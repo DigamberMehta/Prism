@@ -1,14 +1,411 @@
+import { listeningModel, nativeModels, TRANSCRIBE } from "./StreamingSession";
 import { BrowserWindow, app, screen } from "electron";
 
 import { AudioHelper } from "./AudioHelper";
+import { FileReferenceHelper } from "./FileReferenceHelper";
+import {
+  DIRECT_AUDIO_MODE_ID,
+  GeminiLiveHelper,
+  LiveStatus,
+  UsageEvent,
+  VadMode,
+} from "./GeminiLiveHelper";
 import { ProcessingHelper } from "./ProcessingHelper";
 import { ScreenCaptureHelper } from "./ScreenCaptureHelper";
 import { ScreenshotHelper } from "./ScreenshotHelper";
 import { ShortcutsHelper } from "./shortcuts";
+import { PinManager } from "./PinHelper";
 import { initializeIpcHandlers } from "./ipcHandlers";
 import path from "path";
+import fs from "fs";
 
 let store: any = null;
+
+export interface AppLogEntry {
+  id: number;
+  timestamp: string;
+  level: "info" | "warn" | "error" | "api";
+  source: string;
+  message: string;
+}
+
+export interface UsageBucket {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedUsd: number;
+  estimatedInr: number;
+  requests: number;
+}
+
+export interface UsageStats {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedUsd: number;
+  estimatedInr: number;
+  requests: number;
+  liveTurns: number;
+  apiCalls: number;
+  directAudio: UsageBucket;
+}
+
+const emptyBucket = (): UsageBucket => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  estimatedUsd: 0,
+  estimatedInr: 0,
+  requests: 0,
+});
+
+const USD_TO_INR = 86;
+const sessionUsage: UsageStats = {
+  inputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  estimatedUsd: 0,
+  estimatedInr: 0,
+  requests: 0,
+  liveTurns: 0,
+  apiCalls: 0,
+  directAudio: emptyBucket(),
+};
+
+function estimateCostUsd(event: UsageEvent): number {
+  const u = event.usage || {};
+  const promptTok = Number(u.promptTokenCount ?? 0) || 0;
+  const outputTok =
+    (Number(u.responseTokenCount ?? u.candidatesTokenCount ?? 0) || 0) +
+    (Number(u.thoughtsTokenCount ?? 0) || 0);
+
+  // Standard generateContent API approximate rates (conservative tier estimates)
+  const m = (event.model || "").toLowerCase();
+  if (event.source === "direct-audio") {
+    const details = Array.isArray(u.promptTokensDetails)
+      ? u.promptTokensDetails
+      : null;
+    let inCost = 0;
+    if (details && details.length > 0) {
+      let remaining = promptTok;
+      for (const item of details) {
+        const count = Number(item.tokenCount) || 0;
+        const rate = item.modality === "AUDIO" ? 1.0 : 0.5;
+        inCost += count * rate;
+        remaining -= count;
+      }
+      inCost += Math.max(0, remaining) * 0.5;
+    } else {
+      inCost = promptTok * 1.0;
+    }
+    return (inCost + outputTok * 3.0) / 1_000_000;
+  }
+  if (m === TRANSCRIBE) return (promptTok * 2.5 + outputTok * 15) / 1_000_000;
+  if (nativeModels.has(m)) {
+    const subtotal = (details: any[], total: number, output: boolean) => {
+      let cost = 0;
+      let remaining = total;
+      for (const item of details || []) {
+        const count = Number(item.tokenCount) || 0;
+        const rate = item.modality === "AUDIO" ? (output ? 12 : 3)
+          : output ? 4.5 : item.modality === "TEXT" ? 0.75 : 1;
+        cost += count * rate;
+        remaining -= count;
+      }
+      return cost + Math.max(0, remaining) * (output ? 12 : 3);
+    };
+    return (subtotal(u.promptTokensDetails, promptTok, false) +
+      subtotal(u.responseTokensDetails, outputTok, true)) / 1_000_000;
+  }
+  let inRate = 0.5;
+  let outRate = 2.0;
+  if (m === "gemini-3.5-flash-lite") {
+    inRate = 0.30;
+    outRate = 2.50;
+  } else if (m.includes("lite") || m.includes("helium")) {
+    inRate = 0.25;
+    outRate = 1.5;
+  } else if (m.includes("carbon") || m.includes("pro")) {
+    inRate = 2.0;
+    outRate = 10.0;
+  } else if (m.includes("neon")) {
+    inRate = 1.0;
+    outRate = 5.0;
+  }
+  return (promptTok / 1_000_000) * inRate + (outputTok / 1_000_000) * outRate;
+}
+
+export function getUsageStats(): UsageStats {
+  return {
+    ...sessionUsage,
+    directAudio: { ...sessionUsage.directAudio },
+  };
+}
+
+export function resetUsageStats(): UsageStats {
+  sessionUsage.inputTokens = 0;
+  sessionUsage.outputTokens = 0;
+  sessionUsage.totalTokens = 0;
+  sessionUsage.estimatedUsd = 0;
+  sessionUsage.estimatedInr = 0;
+  sessionUsage.requests = 0;
+  sessionUsage.liveTurns = 0;
+  sessionUsage.apiCalls = 0;
+  sessionUsage.directAudio = emptyBucket();
+  const snap = getUsageStats();
+  if (state?.mainWindow && !state.mainWindow.isDestroyed()) {
+    try {
+      state.mainWindow.webContents.send("usage-updated", snap);
+    } catch {
+      // ignore
+    }
+  }
+  return snap;
+}
+
+export function recordUsage(event: UsageEvent): void {
+  const u = event.usage;
+  if (!u) return;
+  const inTok = Number(u.promptTokenCount ?? 0) || 0;
+  const outTok =
+    (Number(u.responseTokenCount ?? u.candidatesTokenCount ?? 0) || 0) +
+    (Number(u.thoughtsTokenCount ?? 0) || 0);
+  const totalTok = Number(u.totalTokenCount ?? inTok + outTok) || inTok + outTok;
+  const costUsd = estimateCostUsd(event);
+
+  sessionUsage.inputTokens += inTok;
+  sessionUsage.outputTokens += outTok;
+  sessionUsage.totalTokens += totalTok;
+  sessionUsage.estimatedUsd += costUsd;
+  sessionUsage.estimatedInr = sessionUsage.estimatedUsd * USD_TO_INR;
+  sessionUsage.requests += 1;
+  if (event.source === "direct-audio") {
+    sessionUsage.directAudio.inputTokens += inTok;
+    sessionUsage.directAudio.outputTokens += outTok;
+    sessionUsage.directAudio.totalTokens += totalTok;
+    sessionUsage.directAudio.estimatedUsd += costUsd;
+    sessionUsage.directAudio.estimatedInr =
+      sessionUsage.directAudio.estimatedUsd * USD_TO_INR;
+    sessionUsage.directAudio.requests += 1;
+  } else if (event.source === "live") {
+    sessionUsage.liveTurns += 1;
+  } else {
+    sessionUsage.apiCalls += 1;
+  }
+
+  const snap = getUsageStats();
+  if (state?.mainWindow && !state.mainWindow.isDestroyed()) {
+    try {
+      state.mainWindow.webContents.send("usage-updated", snap);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export interface HitRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+const hitState: {
+  toolbar: HitRect | null;
+  panel: HitRect | null;
+  menuPinned: boolean;
+  dragActive: boolean;
+  lastIgnore: boolean | null;
+  pollTimer: NodeJS.Timeout | null;
+} = {
+  toolbar: null,
+  panel: null,
+  menuPinned: false,
+  dragActive: false,
+  lastIgnore: null,
+  pollTimer: null,
+};
+
+function pointInRect(lx: number, ly: number, r: HitRect | null): boolean {
+  if (!r || r.width <= 0 || r.height <= 0) return false;
+  const pad = 4;
+  return (
+    lx >= r.x - pad &&
+    lx <= r.x + r.width + pad &&
+    ly >= r.y - pad &&
+    ly <= r.y + r.height + pad
+  );
+}
+
+function syncMouseIgnoreState(): void {
+  const win = state?.mainWindow;
+  if (!win || win.isDestroyed() || !state.isWindowVisible) return;
+
+  // If no rects reported yet, fall back to renderer-driven behavior
+  if (!hitState.toolbar && !hitState.panel && !hitState.menuPinned && !hitState.dragActive) {
+    return;
+  }
+
+  let shouldIgnore = true;
+  if (hitState.dragActive || hitState.menuPinned) {
+    shouldIgnore = false;
+  } else {
+    try {
+      const cursor = screen.getCursorScreenPoint();
+      const bounds = win.getBounds();
+      const lx = cursor.x - bounds.x;
+      const ly = cursor.y - bounds.y;
+      if (pointInRect(lx, ly, hitState.toolbar) || pointInRect(lx, ly, hitState.panel)) {
+        shouldIgnore = false;
+      }
+    } catch {
+      return;
+    }
+  }
+
+  if (hitState.lastIgnore !== shouldIgnore) {
+    hitState.lastIgnore = shouldIgnore;
+    try {
+      if (shouldIgnore) {
+        win.setIgnoreMouseEvents(true, { forward: true });
+      } else {
+        win.setIgnoreMouseEvents(false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function updateHitRegion(
+  kind: "toolbar" | "panel",
+  rect: HitRect | null,
+): void {
+  hitState[kind] = rect;
+  syncMouseIgnoreState();
+}
+
+export function setMenuPinned(pinned: boolean): void {
+  hitState.menuPinned = pinned;
+  syncMouseIgnoreState();
+}
+
+export function setDragActive(active: boolean): void {
+  hitState.dragActive = active;
+  syncMouseIgnoreState();
+}
+
+export function notifyIgnoreState(ignored: boolean): void {
+  hitState.lastIgnore = ignored;
+}
+
+const MAX_APP_LOGS = 250;
+let appLogSeq = 1;
+const appLogBuffer: AppLogEntry[] = [];
+
+// Logging function
+const LOG_FILE = path.join(process.env.HOME || "/tmp", "Library/Logs/Cass.log");
+
+function ensureLogDir() {
+  const logDir = path.dirname(LOG_FILE);
+  if (!fs.existsSync(logDir)) {
+    fs.mkdirSync(logDir, { recursive: true });
+  }
+}
+
+function classifyLog(raw: string): {
+  level: AppLogEntry["level"];
+  source: string;
+} {
+  const lower = raw.toLowerCase();
+  let source = "App";
+  if (raw.includes("[GeminiLive]")) source = "Live API";
+  else if (raw.includes("[AudioMixer]") || raw.includes("[SystemTap]") || raw.includes("[Mic]")) source = "Audio";
+  else if (raw.includes("[API]") || raw.includes("ProcessingHelper") || raw.includes("Gemini")) source = "API";
+  else if (raw.includes("[Screenshot]")) source = "Screen";
+  else if (raw.includes("[LiveIn]")) source = "LiveIn";
+  else if (raw.includes("[RENDERER]")) source = "UI";
+
+  let level: AppLogEntry["level"] = "info";
+  if (
+    raw.includes("[ERROR]") ||
+    lower.includes("error:") ||
+    lower.includes("failed") ||
+    lower.includes("refusing") ||
+    lower.includes("api key not found") ||
+    lower.includes("enoent") ||
+    lower.includes("timed out")
+  ) {
+    level = "error";
+  } else if (
+    raw.includes("WARNING") ||
+    raw.includes("WARN") ||
+    lower.includes("warn") ||
+    lower.includes("goaway") ||
+    lower.includes("reconnecting") ||
+    lower.includes("rejected") ||
+    lower.includes("closed (code=")
+  ) {
+    level = "warn";
+  } else if (
+    source === "Live API" ||
+    source === "API" ||
+    raw.includes("Snapshot sent") ||
+    raw.includes("Watch frame sent") ||
+    raw.includes("Setup complete") ||
+    raw.includes("Config updated")
+  ) {
+    level = "api";
+  }
+  return { level, source };
+}
+
+function recordAppLog(message: string, forcedLevel?: AppLogEntry["level"]) {
+  // Skip ultra-noisy renderer mic polling lines from the structured in-app tab
+  if (message.includes("[MicDebug] checkRecordingStatus") || message.includes("[MicDebug] Making API call") || message.includes("[MicDebug] API response received")) {
+    return;
+  }
+  const { level, source } = classifyLog(message);
+  const entry: AppLogEntry = {
+    id: appLogSeq++,
+    timestamp: new Date().toISOString(),
+    level: forcedLevel ?? level,
+    source,
+    message,
+  };
+  appLogBuffer.push(entry);
+  if (appLogBuffer.length > MAX_APP_LOGS) {
+    appLogBuffer.shift();
+  }
+  if (state?.mainWindow && !state.mainWindow.isDestroyed()) {
+    try {
+      state.mainWindow.webContents.send("app-log-entry", entry);
+    } catch {
+      // ignore if window is tearing down
+    }
+  }
+}
+
+export function getAppLogs(): AppLogEntry[] {
+  return [...appLogBuffer];
+}
+
+export function clearAppLogs(): void {
+  appLogBuffer.length = 0;
+}
+
+function logToFile(message: string, level?: AppLogEntry["level"]) {
+  ensureLogDir();
+  const timestamp = new Date().toISOString();
+  const logMessage = `[${timestamp}] ${message}\n`;
+  try {
+    fs.appendFileSync(LOG_FILE, logMessage, "utf-8");
+  } catch {
+    // ignore file write errors
+  }
+  recordAppLog(message, level);
+  console.log(message);
+}
 
 async function initializeStore() {
   try {
@@ -38,14 +435,14 @@ async function initializeStore() {
         } catch (readError) {
           console.error(
             `Error reading config file at ${configPath}:`,
-            readError
+            readError,
           );
           try {
             await fs.writeFile(configPath, JSON.stringify({}), "utf8");
           } catch (writeError) {
             console.error(
               `Failed to reset corrupted config file at ${configPath}:`,
-              writeError
+              writeError,
             );
           }
           return undefined;
@@ -65,7 +462,7 @@ async function initializeStore() {
           await fs.writeFile(
             configPath,
             JSON.stringify(config, null, 2),
-            "utf8"
+            "utf8",
           );
           return true;
         } catch (error) {
@@ -122,6 +519,7 @@ interface State {
   isWindowVisible: boolean;
   windowPosition: { x: number; y: number } | null;
   windowSize: { width: number; height: number } | null;
+  windowOpacity: number;
   screenWidth: number;
   screenHeight: number;
   currentX: number;
@@ -133,6 +531,8 @@ interface State {
   processingHelper: any;
   screenCaptureHelper: ScreenCaptureHelper | null;
   audioHelper: AudioHelper | null;
+  geminiLiveHelper: GeminiLiveHelper | null;
+  fileReferenceHelper: FileReferenceHelper | null;
   view: "initial" | "response" | "followup";
   step: number;
 }
@@ -142,6 +542,7 @@ const state: State = {
   isWindowVisible: false,
   windowPosition: null,
   windowSize: null,
+  windowOpacity: 1.0,
   screenWidth: 0,
   screenHeight: 0,
   currentX: 0,
@@ -152,6 +553,8 @@ const state: State = {
   processingHelper: null,
   screenCaptureHelper: null,
   audioHelper: null,
+  geminiLiveHelper: null,
+  fileReferenceHelper: null,
   view: "initial",
   step: 0,
   PROCESSING_EVENTS: {
@@ -179,6 +582,7 @@ export interface IProcessingHelperDeps {
   PROCESSING_EVENTS: typeof state.PROCESSING_EVENTS;
   getAudioHelper: () => AudioHelper | null;
   getRecordingStatus: () => { isRecording: boolean; recording?: any };
+  getFileReferenceHelper?: () => FileReferenceHelper | null;
 }
 
 export interface IShortcutsHelperDeps {
@@ -199,9 +603,14 @@ export interface IShortcutsHelperDeps {
   setHasFollowedUp: (value: boolean) => void;
   getHasFollowedUp: () => boolean;
   getConfiguredModel: () => Promise<string>;
+  stopRecording: () => Promise<{ success: boolean; error?: string }>;
+  getAudioHelper: () => AudioHelper | null;
+  getGeminiLiveHelper: () => GeminiLiveHelper | null;
+  adjustWindowOpacity: (delta: number) => number;
 }
 
 export interface initializeIpcHandlerDeps {
+  getConfiguredModel: () => Promise<string>;
   getMainWindow: () => BrowserWindow | null;
   getScreenshotQueue: () => string[];
   getExtraScreenshotQueue: () => string[];
@@ -229,12 +638,114 @@ export interface initializeIpcHandlerDeps {
     error?: string;
   }>;
   getAudioBase64: (filePath: string) => Promise<string>;
+  getGeminiLiveHelper: () => GeminiLiveHelper | null;
+  getWindowOpacity: () => number;
+  setWindowOpacity: (value: number) => number;
+  adjustWindowOpacity: (delta: number) => number;
+  getFileReferenceHelper: () => FileReferenceHelper | null;
+  getShortcutsHelper: () => ShortcutsHelper | null;
+  getPinManager: () => PinManager;
 }
 
 function initializeHelpers() {
   state.screenshotHelper = new ScreenshotHelper(state.view);
   state.screenCaptureHelper = new ScreenCaptureHelper();
   state.audioHelper = new AudioHelper();
+  state.fileReferenceHelper = new FileReferenceHelper((msg, level) =>
+    logToFile(msg, level),
+  );
+  state.geminiLiveHelper = new GeminiLiveHelper({
+    getApiKey: async () => (await getStoreValue("api-key")) || process.env.API_KEY,
+    getLiveModel: async () => {
+      const saved = await getStoreValue("listening-model");
+      if (saved === DIRECT_AUDIO_MODE_ID) return DIRECT_AUDIO_MODE_ID;
+      return listeningModel(saved, await getStoreValue("live-model"));
+    },
+    getAnswerModel: getConfiguredModel,
+    getThinkingLevel: async () =>
+      (await getStoreValue("thinking-level")) || "medium",
+    getLiveAudioMode: async () =>
+      ((await getStoreValue("live-audio-mode")) as "system" | "mixed") || "system",
+    getInterviewRole: async () =>
+      (await getStoreValue("interview-role")) || "Full Stack",
+    getCodingLanguage: async () =>
+      (await getStoreValue("coding-language")) || "Java",
+    getVadMode: async () =>
+      ((await getStoreValue("vad-mode")) as VadMode) || "calm",
+    getSilenceThreshold: async () => {
+      const val = Number((await getStoreValue("direct-silence-threshold")) ?? 0.008);
+      return Number.isFinite(val) ? val : 0.008;
+    },
+    getMaxOutputTokens: async () => {
+      const val = Number((await getStoreValue("max-output-tokens")) ?? 1500);
+      return Number.isFinite(val) && val > 0 ? val : 1500;
+    },
+    getPinnedDocuments: async () => {
+      const helper = state.fileReferenceHelper;
+      if (!helper) return [];
+      return await helper.getPinnedDocsForLive();
+    },
+    getScreenshotHelper: () => state.screenshotHelper,
+    onStatusChange: (status: LiveStatus) => {
+      const win = state.mainWindow;
+      if (win && !win.isDestroyed()) {
+        win.webContents.send("live-status-changed", status);
+      }
+    },
+    onTurnStart: () => {
+      const win = state.mainWindow;
+      setView("response");
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(state.PROCESSING_EVENTS.INITIAL_START);
+      }
+    },
+    onTextChunk: (text: string) => {
+      const win = state.mainWindow;
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(state.PROCESSING_EVENTS.RESPONSE_CHUNK, {
+          response: text,
+        });
+      }
+    },
+    onTurnComplete: (fullText: string) => {
+      const win = state.mainWindow;
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(state.PROCESSING_EVENTS.RESPONSE_SUCCESS, {
+          response: fullText,
+        });
+      }
+    },
+    onError: (message: string) => {
+      logToFile(`[GeminiLive] [ERROR] ${message}`, "error");
+      const win = state.mainWindow;
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(
+          state.PROCESSING_EVENTS.INITIAL_RESPONSE_ERROR,
+          message,
+        );
+      }
+    },
+    onInputTranscript: (text: string) => {
+      logToFile(`[LiveIn] ${text}`);
+      const win = state.mainWindow;
+      if (win && !win.isDestroyed()) {
+        try {
+          win.webContents.send("live-input-transcript", {
+            text,
+            timestamp: Date.now(),
+          });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    onUsage: (event: UsageEvent) => {
+      recordUsage(event);
+    },
+    log: (message: string) => {
+      logToFile(message);
+    },
+  });
   state.processingHelper = new ProcessingHelper({
     getScreenshotHelper,
     getMainWindow,
@@ -250,6 +761,7 @@ function initializeHelpers() {
     getConfiguredModel,
     getAudioHelper,
     getRecordingStatus,
+    getFileReferenceHelper,
   } as IProcessingHelperDeps);
   state.shortcutsHelper = new ShortcutsHelper({
     getMainWindow,
@@ -261,14 +773,14 @@ function initializeHelpers() {
     toggleMainWindow,
     moveWindowLeft: () =>
       moveWindowHorizontal((x) =>
-        Math.max(-(state.windowSize?.width || 0) / 2, x - state.step)
+        Math.max(-(state.windowSize?.width || 0) / 2, x - state.step),
       ),
     moveWindowRight: () =>
       moveWindowHorizontal((x) =>
         Math.min(
           state.screenWidth - (state.windowSize?.width || 0) / 2,
-          x + state.step
-        )
+          x + state.step,
+        ),
       ),
     moveWindowUp: () => moveWindowVertical((y) => y - state.step),
     moveWindowDown: () => moveWindowVertical((y) => y + state.step),
@@ -277,26 +789,36 @@ function initializeHelpers() {
     setHasFollowedUp,
     getHasFollowedUp,
     getConfiguredModel,
+    stopRecording,
+    getAudioHelper,
+    getGeminiLiveHelper,
+    adjustWindowOpacity,
   } as IShortcutsHelperDeps);
 }
 
 async function createWindow(): Promise<BrowserWindow> {
+  logToFile("createWindow() called");
   if (state.mainWindow) {
+    logToFile("Main window already exists");
     return state.mainWindow;
   }
 
   const primaryDisplay = screen.getPrimaryDisplay();
-  const workArea = primaryDisplay.workAreaSize;
-  state.screenWidth = workArea.width;
-  state.screenHeight = workArea.height;
+  const workAreaBounds = primaryDisplay.workArea;
+  const initialWidth = 600;
+  state.screenWidth = workAreaBounds.width;
+  state.screenHeight = workAreaBounds.height;
   state.step = 60;
-  state.currentY = 50;
+  state.currentX = Math.round(
+    workAreaBounds.x + (workAreaBounds.width - initialWidth) / 2,
+  );
+  state.currentY = workAreaBounds.y + 8;
 
   const windowSettings: Electron.BrowserWindowConstructorOptions = {
     height: 600,
-    width: 800,
+    width: initialWidth,
     x: state.currentX,
-    y: 50,
+    y: state.currentY,
     alwaysOnTop: true,
     webPreferences: {
       nodeIntegration: true,
@@ -304,7 +826,7 @@ async function createWindow(): Promise<BrowserWindow> {
       preload: path.join(__dirname, "preload.js"),
       scrollBounce: true,
     },
-    show: true,
+    show: false,
     frame: false,
     transparent: true,
     fullscreenable: false,
@@ -320,6 +842,7 @@ async function createWindow(): Promise<BrowserWindow> {
   };
 
   state.mainWindow = new BrowserWindow(windowSettings);
+  logToFile("BrowserWindow created");
 
   // Ensure window starts non-interactive (click-through) immediately
   state.mainWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -327,6 +850,12 @@ async function createWindow(): Promise<BrowserWindow> {
   // Add more detailed logging for window events
   state.mainWindow.webContents.on("did-finish-load", () => {
     console.log("Window finished loading");
+    // Show the window after content loads
+    if (!state.isWindowVisible) {
+      state.mainWindow?.setOpacity(state.windowOpacity);
+      state.mainWindow?.show();
+      state.isWindowVisible = true;
+    }
     // Re-enable click-through after load
     state.mainWindow?.setIgnoreMouseEvents(true, { forward: true });
   });
@@ -359,13 +888,13 @@ async function createWindow(): Promise<BrowserWindow> {
             console.error("Failed to load built files on retry:", error);
           });
       }, 1000);
-    }
+    },
   );
 
   // Load the app - always load from built files
   console.log("Loading application from built files...");
   if (app.isPackaged) {
-    state.mainWindow.loadFile(path.join(__dirname, "../index.html"));
+    state.mainWindow.loadFile(path.join(__dirname, "../dist/index.html"));
   } else {
     state.mainWindow.loadURL("http://localhost:54321");
   }
@@ -424,6 +953,12 @@ async function createWindow(): Promise<BrowserWindow> {
     }
   }, 500); // Check every 500ms
 
+  // Main-process cursor hit-testing bypasses macOS { forward: true } I-beam drops
+  // when Cass floats on top of a focused background text area/editor.
+  if (hitState.pollTimer) clearInterval(hitState.pollTimer);
+  hitState.lastIgnore = true;
+  hitState.pollTimer = setInterval(syncMouseIgnoreState, 50);
+
   // Initialize window state
   const bounds = state.mainWindow.getBounds();
   state.windowPosition = { x: bounds.x, y: bounds.y };
@@ -436,17 +971,17 @@ async function createWindow(): Promise<BrowserWindow> {
   if (process.platform === "darwin") {
     if (!state.screenCaptureHelper) {
       console.warn(
-        "ScreenCaptureHelper not initialized. Screen capture protection will be disabled."
+        "ScreenCaptureHelper not initialized. Screen capture protection will be disabled.",
       );
     } else {
       try {
         const success =
           await state.screenCaptureHelper.startScreenCaptureProtection(
-            state.mainWindow
+            state.mainWindow,
           );
         if (!success) {
           console.warn(
-            "Failed to start screen capture protection. App will continue without invisibility feature."
+            "Failed to start screen capture protection. App will continue without invisibility feature.",
           );
         } else {
           console.log("ScreenCaptureKit protection enabled successfully");
@@ -454,13 +989,13 @@ async function createWindow(): Promise<BrowserWindow> {
       } catch (error) {
         console.warn("Error starting ScreenCaptureKit protection:", error);
         console.warn(
-          "Continuing without screen capture protection. App will be visible in screen shares."
+          "Continuing without screen capture protection. App will be visible in screen shares.",
         );
       }
     }
   } else {
     console.warn(
-      "Screen capture protection is only available on macOS. Some features may not work as expected."
+      "Screen capture protection is only available on macOS. Some features may not work as expected.",
     );
   }
 
@@ -482,6 +1017,16 @@ function handleWindowResize(): void {
 }
 
 function handleWindowClosed(): void {
+  beforeSettings = null;
+  if (hitState.pollTimer) {
+    clearInterval(hitState.pollTimer);
+    hitState.pollTimer = null;
+  }
+  hitState.toolbar = null;
+  hitState.panel = null;
+  hitState.menuPinned = false;
+  hitState.dragActive = false;
+  hitState.lastIgnore = null;
   state.mainWindow = null;
   state.isWindowVisible = false;
   state.windowPosition = null;
@@ -529,7 +1074,7 @@ function showMainWindow(): void {
       state.mainWindow.show();
     }
 
-    state.mainWindow.setOpacity(1);
+    state.mainWindow.setOpacity(state.windowOpacity);
     state.isWindowVisible = true;
   }
 }
@@ -552,7 +1097,7 @@ function moveWindowHorizontal(updateFn: (x: number) => number): void {
   state.currentX = updateFn(state.currentX);
   state.mainWindow.setPosition(
     Math.round(state.currentX),
-    Math.round(state.currentY)
+    Math.round(state.currentY),
   );
 }
 
@@ -570,7 +1115,7 @@ function moveWindowVertical(updateFn: (y: number) => number): void {
     state.currentY = newY;
     state.mainWindow.setPosition(
       Math.round(state.currentX),
-      Math.round(state.currentY)
+      Math.round(state.currentY),
     );
   }
 }
@@ -581,18 +1126,48 @@ function quitApplication(): void {
   app.quit();
 }
 
+// Keep ordinary toolbar measurements from shrinking the expanded settings window.
+let beforeSettings: Electron.Rectangle | null = null;
+
+export function setSettingsOpen(open: boolean): void {
+  const win = state.mainWindow;
+  if (!win || win.isDestroyed()) return;
+  if (!open) {
+    if (beforeSettings) win.setBounds(beforeSettings);
+    beforeSettings = null;
+    return;
+  }
+  if (beforeSettings) return;
+  const bounds = win.getBounds();
+  beforeSettings = bounds;
+  const area = screen.getDisplayMatching(bounds).workArea;
+  // Allow 64 px for the toolbar and 16 px below the settings panel.
+  const height = Math.min(512 + 80, area.height);
+  win.setBounds({
+    ...bounds,
+    height,
+    y: Math.max(area.y, Math.min(bounds.y, area.y + area.height - height)),
+  });
+}
+
 // Window dimension functions
 function setWindowDimensions(width: number, height: number): void {
+  if (beforeSettings) return;
   if (state.mainWindow && !state.mainWindow.isDestroyed()) {
     const [currentX, currentY] = state.mainWindow.getPosition();
     const primaryDisplay = screen.getPrimaryDisplay();
     const workArea = primaryDisplay.workAreaSize;
-    const maxWidth = Math.floor(workArea.width * 0.5);
+    const maxWidth = Math.min(620, Math.floor(workArea.width * 0.48));
+    const newWidth = Math.min(Math.max(width + 16, 480), maxWidth);
+    const clampedX = Math.max(
+      0,
+      Math.min(currentX, workArea.width - newWidth),
+    );
 
     state.mainWindow.setBounds({
-      x: Math.min(currentX, workArea.width - maxWidth),
+      x: clampedX,
       y: currentY,
-      width: Math.min(width + 32, maxWidth),
+      width: newWidth,
       height: Math.ceil(height),
     });
   }
@@ -605,21 +1180,20 @@ async function loadEnvVariables() {
     // Instead, check if we have a stored API key in our config file
     // Read config using the new store functions
     const storedApiKey = await getStoreValue("api-key");
-    const storedModel =
-      (await getStoreValue("api-model")) || "gemini-2.5-flash"; // Default model
+    const effectiveModel = await getConfiguredModel();
 
-    if (storedApiKey && storedModel) {
+    if (storedApiKey && effectiveModel) {
       // Set generic environment variables
       process.env.API_PROVIDER = "gemini"; // Always use gemini
       process.env.API_KEY = storedApiKey;
-      process.env.API_MODEL = storedModel;
+      process.env.API_MODEL = effectiveModel;
 
       console.log(
-        `API configuration loaded: Provider=gemini, Model=${storedModel}`
+        `API configuration loaded: Provider=gemini, Model=${effectiveModel}`,
       );
     } else {
       console.log(
-        "No API key found in user preferences. User will be prompted to enter one."
+        "No API key found in user preferences. User will be prompted to enter one.",
       );
 
       // Since we're going to prompt the user for the API key, we can set up a one-time
@@ -648,9 +1222,22 @@ async function loadEnvVariables() {
 // Initialize application
 async function initializeApp() {
   try {
+    logToFile("=== App Initialization Started ===");
+    logToFile(`App is packaged: ${app.isPackaged}`);
+    logToFile(`App path: ${app.getAppPath()}`);
+
     await loadEnvVariables();
+    const savedOpacity = await getStoreValue("window-opacity");
+    if (typeof savedOpacity === "number" && !Number.isNaN(savedOpacity)) {
+      state.windowOpacity = Math.max(0.2, Math.min(1.0, savedOpacity));
+    }
+    logToFile("Environment variables loaded");
+
     initializeHelpers();
+    logToFile("Helpers initialized");
+
     initializeIpcHandlers({
+      getConfiguredModel,
       getMainWindow: () => state.mainWindow,
       setWindowDimensions,
       getScreenshotQueue: () =>
@@ -668,14 +1255,14 @@ async function initializeApp() {
       setView: (view) => state.screenshotHelper?.setView(view) || {},
       moveWindowLeft: () =>
         moveWindowHorizontal((x) =>
-          Math.max(-(state.windowSize?.width || 0) / 2, x - state.step)
+          Math.max(-(state.windowSize?.width || 0) / 2, x - state.step),
         ),
       moveWindowRight: () =>
         moveWindowHorizontal((x) =>
           Math.min(
             state.screenWidth - (state.windowSize?.width || 0) / 2,
-            x + state.step
-          )
+            x + state.step,
+          ),
         ),
       moveWindowUp: () => moveWindowVertical((y) => y - state.step),
       moveWindowDown: () => moveWindowVertical((y) => y + state.step),
@@ -696,10 +1283,31 @@ async function initializeApp() {
       startRecording,
       stopRecording,
       getAudioBase64,
+      getGeminiLiveHelper,
+      getWindowOpacity,
+      setWindowOpacity,
+      adjustWindowOpacity,
+      getFileReferenceHelper,
+      getShortcutsHelper: () => state.shortcutsHelper,
+      getPinManager,
     });
+    logToFile("IPC handlers initialized");
+
     await createWindow();
-    state.shortcutsHelper?.registerGlobalShortcuts();
+    logToFile("Main window created");
+
+    const savedShortcuts = await getStoreValue("custom-shortcuts");
+    const failedShortcuts =
+      state.shortcutsHelper?.registerGlobalShortcuts(savedShortcuts) || [];
+    if (failedShortcuts.length > 0) {
+      logToFile(
+        `[Shortcuts] WARNING: Could not register: ${failedShortcuts.join(", ")}`,
+        "warn",
+      );
+    }
+    logToFile("Global shortcuts registered");
   } catch (error) {
+    logToFile(`Failed to initialize application: ${error}`);
     console.error("Failed to initialize application:", error);
     app.quit();
   }
@@ -764,18 +1372,64 @@ function getHasFollowedUp(): boolean {
 // Function to get the configured model from the store
 async function getConfiguredModel(): Promise<string> {
   try {
-    // Use the exported getter
-    const model = (await getStoreValue("api-model")) || "gemini-2.5-flash";
-    return model;
+    // Use the exported getter (auto-migrate deprecated 2.5-flash)
+    const model =
+      (await getStoreValue("api-model")) || "gemini-3.5-flash-lite";
+    if (model !== "gemini-2.5-flash") return model;
+    // Preserve an explicit custom selection while migrating the old default.
+    const custom = await getStoreValue("custom-models");
+    return custom?.ai?.some((item: { value: string }) => item.value === model)
+      ? model : "gemini-3.5-flash-lite";
   } catch (error) {
     console.error("Error getting configured model from store:", error);
-    return "gemini-2.5-flash"; // Return default on error
+    return "gemini-3.5-flash-lite"; // Return default on error
   }
 }
 
 // Audio helper accessor functions
 function getAudioHelper(): AudioHelper | null {
   return state.audioHelper;
+}
+
+function getGeminiLiveHelper(): GeminiLiveHelper | null {
+  return state.geminiLiveHelper;
+}
+
+const pinManager = new PinManager({
+  get: async () => await getStoreValue("api-pin"),
+  set: async (next) => {
+    if (next === null) return await setStoreValue("api-pin", null);
+    return await setStoreValue("api-pin", next);
+  },
+});
+
+function getPinManager(): PinManager {
+  return pinManager;
+}
+
+function getFileReferenceHelper(): FileReferenceHelper | null {
+  return state.fileReferenceHelper;
+}
+
+function getWindowOpacity(): number {
+  return state.windowOpacity;
+}
+
+function setWindowOpacity(value: number): number {
+  const clamped = Math.round(Math.max(0.2, Math.min(1.0, value)) * 100) / 100;
+  state.windowOpacity = clamped;
+  setStoreValue("window-opacity", clamped).catch(() => {});
+  if (state.mainWindow && !state.mainWindow.isDestroyed() && state.isWindowVisible) {
+    state.mainWindow.setOpacity(clamped);
+  }
+  if (state.mainWindow && !state.mainWindow.isDestroyed()) {
+    state.mainWindow.webContents.send("opacity-changed", clamped);
+  }
+  return clamped;
+}
+
+function adjustWindowOpacity(delta: number): number {
+  return setWindowOpacity(state.windowOpacity + delta);
 }
 
 function getRecordingStatus(): { isRecording: boolean; recording?: any } {
@@ -835,14 +1489,20 @@ export {
   startRecording,
   stopRecording,
   getAudioBase64,
+  logToFile,
 };
 
-app.whenReady().then(initializeApp);
+logToFile("Cass app starting...");
+app.whenReady().then(() => {
+  logToFile("App is ready");
+  initializeApp();
+});
 
 // Handle app events for proper cleanup
 app.on("before-quit", async () => {
+  logToFile("App is about to quit, cleaning up...");
   console.log(
-    "App is about to quit, cleaning up ScreenCaptureKit protection, screenshots, and audio recordings..."
+    "App is about to quit, cleaning up ScreenCaptureKit protection, screenshots, and audio recordings...",
   );
   if (state.screenCaptureHelper) {
     await state.screenCaptureHelper.stopScreenCaptureProtection();
@@ -854,6 +1514,11 @@ app.on("before-quit", async () => {
   }
 
   // Clean up audio recordings
+  if (state.geminiLiveHelper) {
+    await state.geminiLiveHelper.stopLiveSession();
+    console.log("Gemini Live session stopped");
+  }
+
   if (state.audioHelper) {
     state.audioHelper.cleanupAllRecordings();
     console.log("Audio recordings cleaned up");
@@ -872,6 +1537,10 @@ app.on("window-all-closed", async () => {
   }
 
   // Clean up audio recordings
+  if (state.geminiLiveHelper) {
+    await state.geminiLiveHelper.stopLiveSession();
+  }
+
   if (state.audioHelper) {
     state.audioHelper.cleanupAllRecordings();
     console.log("Audio recordings cleaned up on window close");

@@ -20,20 +20,20 @@ export class ScreenCaptureHelper {
   private getSwiftHelperPath(): string {
     if (app.isPackaged) {
       // In packaged app, the helper should be in Resources
-      return path.join(process.resourcesPath, "swift-helpers");
+      return path.join(process.resourcesPath, "swift-helpers", "ScreenFilterCLI");
     } else {
       // In development, build and use from swift-helpers directory
       const devPath = path.join(
         __dirname,
         "..",
         "swift-helpers",
-        "ScreenFilterCLI"
+        "ScreenFilterCLI",
       );
       const fallbackPath = path.join(
         __dirname,
         "..",
         "swift-helpers",
-        "ScreenFilterCLI"
+        "ScreenFilterCLI",
       );
 
       if (fs.existsSync(devPath)) {
@@ -47,7 +47,7 @@ export class ScreenCaptureHelper {
    * Start the Swift helper to exclude the main window from screen capture
    */
   public async startScreenCaptureProtection(
-    mainWindow: BrowserWindow
+    mainWindow: BrowserWindow,
   ): Promise<boolean> {
     if (process.platform !== "darwin") {
       throw new Error("ScreenCaptureKit protection only available on macOS");
@@ -64,25 +64,27 @@ export class ScreenCaptureHelper {
       const windowTitle = mainWindow.getTitle() || "Cass";
 
       console.log(
-        `Starting ScreenCaptureKit protection for PID: ${pid}, Window: "${windowTitle}"`
+        `Starting ScreenCaptureKit protection for PID: ${pid}, Window: "${windowTitle}"`,
       );
 
       // Check if helper binary exists
       if (!fs.existsSync(this.helperPath)) {
-        console.error(`Swift helper binary not found at: ${this.helperPath}`);
+        console.warn(`Swift helper binary not found at: ${this.helperPath}`);
 
         if (!app.isPackaged) {
           console.log("Attempting to build Swift helper in development...");
           await this.buildSwiftHelper();
           if (!fs.existsSync(this.helperPath)) {
-            throw new Error(
-              `Failed to build Swift helper. Please run 'npm run build:swift' manually and ensure the binary exists at: ${this.helperPath}`
+            console.warn(
+              `Failed to build Swift helper. Continuing without screen capture protection.`,
             );
+            return false;
           }
         } else {
-          throw new Error(
-            `Swift helper binary not found in packaged app at: ${this.helperPath}. The application cannot provide screen capture protection.`
+          console.warn(
+            `Swift helper binary not found in packaged app. Continuing without screen capture protection. App will be visible in screen shares.`,
           );
+          return false;
         }
       }
 
@@ -92,7 +94,7 @@ export class ScreenCaptureHelper {
       } catch (error) {
         console.warn(
           "Failed to set executable permissions on Swift helper:",
-          error
+          error,
         );
       }
 
@@ -103,7 +105,7 @@ export class ScreenCaptureHelper {
         {
           stdio: ["ignore", "pipe", "pipe"],
           detached: false,
-        }
+        },
       );
 
       // Set up event handlers
@@ -119,7 +121,7 @@ export class ScreenCaptureHelper {
       } else {
         this.cleanup();
         throw new Error(
-          "Swift helper failed to start properly. Screen capture protection is required for undetectable operation."
+          "Swift helper failed to start properly. Screen capture protection is required for undetectable operation.",
         );
       }
     } catch (error) {
@@ -219,7 +221,7 @@ export class ScreenCaptureHelper {
             swiftDir,
             ".build",
             "release",
-            "swift-helpers"
+            "swift-helpers",
           );
           const targetBinary = path.join(swiftDir, "ScreenFilterCLI");
 
@@ -236,7 +238,7 @@ export class ScreenCaptureHelper {
         } else {
           console.error("Swift build failed:", errorOutput);
           reject(
-            new Error(`Swift build failed with code ${code}: ${errorOutput}`)
+            new Error(`Swift build failed with code ${code}: ${errorOutput}`),
           );
         }
       });
@@ -258,7 +260,7 @@ export class ScreenCaptureHelper {
       console.log(`Swift helper exited with code ${code}, signal ${signal}`);
       if (this.isHelperRunning) {
         console.warn(
-          "Swift helper exited unexpectedly - ScreenCaptureKit protection may be lost"
+          "Swift helper exited unexpectedly - ScreenCaptureKit protection may be lost",
         );
       }
       this.cleanup();
@@ -295,7 +297,7 @@ export class ScreenCaptureHelper {
    * Wait for the Swift helper to signal it's ready
    */
   private async waitForHelperReady(
-    timeoutMs: number = 15000
+    timeoutMs: number = 15000,
   ): Promise<boolean> {
     if (!this.swiftHelperProcess) return false;
 
@@ -322,7 +324,7 @@ export class ScreenCaptureHelper {
 
         if (output.includes("READY")) {
           console.log(
-            "Swift helper is ready and ScreenCaptureKit protection is active"
+            "Swift helper is ready and ScreenCaptureKit protection is active",
           );
           resolveOnce(true);
         } else if (output.includes("ERROR:")) {
@@ -365,7 +367,7 @@ export class ScreenCaptureHelper {
 
     // This is a basic check - the real permission request happens in the Swift helper
     console.log(
-      "Screen Recording permission will be requested by Swift helper if needed"
+      "Screen Recording permission will be requested by Swift helper if needed",
     );
     return true;
   }

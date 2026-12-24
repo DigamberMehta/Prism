@@ -7,9 +7,21 @@ import { useQuery } from "@tanstack/react-query";
 
 interface InitialProps {
   setView: (view: "initial" | "response" | "followup") => void;
+  onToggleLogs: () => void;
+  onToggleResponse: () => void;
+  unreadErrors: number;
+  clickThrough: boolean;
+  onToggleClickThrough: () => void;
 }
 
-export default function Initial({ setView }: InitialProps) {
+export default function Initial({
+  setView,
+  onToggleLogs,
+  onToggleResponse,
+  unreadErrors,
+  clickThrough,
+  onToggleClickThrough,
+}: InitialProps) {
   const [isTooltipVisible, setIsTooltipVisible] = useState(false);
   const [tooltipHeight, setTooltipHeight] = useState(0);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -71,6 +83,12 @@ export default function Initial({ setView }: InitialProps) {
           <Commands
             onTooltipVisibilityChange={handleTooltipVisibilityChange}
             view="initial"
+            onToggleLogs={onToggleLogs}
+            onToggleResponse={onToggleResponse}
+            isResponseOpen={false}
+            unreadErrors={unreadErrors}
+            clickThrough={clickThrough}
+            onToggleClickThrough={onToggleClickThrough}
           />
         </div>
       </div>

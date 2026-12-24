@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import Initial from "@/components/Initial";
 import Response from "@/components/Response";
@@ -13,7 +13,50 @@ export default function Main() {
   const [view, setView] = useState<"initial" | "response" | "followup">(
     "initial"
   );
+  const [activeTab, setActiveTab] = useState<"response" | "logs">("response");
+  const [clickThrough, setClickThrough] = useState(false);
+  const [unreadErrors, setUnreadErrors] = useState(0);
+  const activeTabRef = useRef<"response" | "logs">("response");
+  activeTabRef.current = activeTab;
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const clearUnreadErrors = useCallback(() => {
+    setUnreadErrors(0);
+  }, []);
+
+  const handleToggleLogsTab = useCallback(() => {
+    setView((currentView) => {
+      if (currentView !== "response") {
+        setActiveTab("logs");
+        setUnreadErrors(0);
+        return "response";
+      }
+      setActiveTab((prev) => {
+        const next = prev === "logs" ? "response" : "logs";
+        if (next === "logs") setUnreadErrors(0);
+        return next;
+      });
+      return currentView;
+    });
+  }, []);
+
+  const handleToggleResponsePanel = useCallback(() => {
+    setView((currentView) => {
+      if (currentView !== "response") {
+        setActiveTab("response");
+        return "response";
+      }
+      if (activeTabRef.current === "logs") {
+        setActiveTab("response");
+        return "response";
+      }
+      return "initial";
+    });
+  }, []);
+
+  const handleClosePanel = useCallback(() => {
+    setView("initial");
+  }, []);
 
   useEffect(() => {
     const cleanup = window.electronAPI.onResetView(() => {
@@ -66,6 +109,7 @@ export default function Main() {
   useEffect(() => {
     const cleanupFunctions = [
       window.electronAPI.onResponseStart(() => {
+        setActiveTab("response");
         setView("response");
       }),
       window.electronAPI.onResetView(() => {
@@ -75,18 +119,55 @@ export default function Main() {
         queryClient.removeQueries({
           queryKey: ["response"],
         });
+        setActiveTab("response");
         setView("initial");
       }),
+      window.electronAPI.onLogToggle?.(() => {
+        handleToggleLogsTab();
+      }),
+      (window.electronAPI as any).onAppLogEntry?.((entry: any) => {
+        if (entry?.level === "error" && activeTabRef.current !== "logs") {
+          setUnreadErrors((n) => n + 1);
+        }
+      }),
     ];
-    return () => cleanupFunctions.forEach((fn) => fn());
-  }, [view]);
+    return () => cleanupFunctions.forEach((fn) => fn?.());
+  }, [view, queryClient, handleToggleLogsTab]);
+
+  const handleToggleClickThrough = useCallback(() => {
+    setClickThrough((prev) => {
+      const next = !prev;
+      if (next) {
+        window.electronAPI.setIgnoreMouseEvents();
+      }
+      return next;
+    });
+  }, []);
 
   return (
-    <div ref={containerRef} className="min-h-screen overflow-hidden">
+    <div ref={containerRef}>
       {view === "initial" ? (
-        <MemoizedInitial setView={setView} />
+        <MemoizedInitial
+          setView={setView}
+          onToggleLogs={handleToggleLogsTab}
+          onToggleResponse={handleToggleResponsePanel}
+          unreadErrors={unreadErrors}
+          clickThrough={clickThrough}
+          onToggleClickThrough={handleToggleClickThrough}
+        />
       ) : view === "response" ? (
-        <MemoizedResponse setView={setView} />
+        <MemoizedResponse
+          setView={setView}
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          onToggleLogs={handleToggleLogsTab}
+          onToggleResponse={handleToggleResponsePanel}
+          onClosePanel={handleClosePanel}
+          unreadErrors={unreadErrors}
+          onClearUnreadErrors={clearUnreadErrors}
+          clickThrough={clickThrough}
+          onToggleClickThrough={handleToggleClickThrough}
+        />
       ) : null}
     </div>
   );

@@ -1,4 +1,5 @@
-import { app } from "electron";
+import { app, nativeImage } from "electron";
+import crypto from "node:crypto";
 import { execFile } from "child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,6 +7,17 @@ import { promisify } from "util";
 import { v4 as uuidv4 } from "uuid";
 
 const execFileAsync = promisify(execFile);
+
+export interface CompressedScreenshot {
+  buffer: Buffer;
+  base64: string;
+  mimeType: "image/jpeg";
+  width: number;
+  height: number;
+  bytes: number;
+  changeScore: number; // 0 = identical, higher = more visual change
+  hash: string;
+}
 
 export class ScreenshotHelper {
   private screenshotQueue: string[] = [];
@@ -16,6 +28,7 @@ export class ScreenshotHelper {
   private readonly extraScreenshotDir: string;
 
   private view: "initial" | "response" | "followup" = "initial";
+  private lastThumbBytes: Buffer | null = null;
 
   constructor(view: "initial" | "response" | "followup" = "initial") {
     this.view = view;
@@ -77,12 +90,77 @@ export class ScreenshotHelper {
 
   private async captureScreenshotMac(): Promise<Buffer> {
     const tmpPath = path.join(app.getPath("temp"), `${uuidv4()}.png`);
-    // Use specific flags to capture only opaque windows and exclude transparent overlays
-    // -x: exclude shadows, -o: only capture windows that are onscreen
-    await execFileAsync("screencapture", ["-x", "-o", tmpPath]);
+    // -x: mute shutter sound
+    await execFileAsync("screencapture", ["-x", tmpPath]);
     const buffer = await fs.promises.readFile(tmpPath);
-    await fs.promises.unlink(tmpPath);
+    await fs.promises.unlink(tmpPath).catch(() => {});
     return buffer;
+  }
+
+  /**
+   * Capture screen and compress directly to a small JPEG using Electron's nativeImage.
+   * For code/DSA snapshots: maxWidth=1440, quality=82 (~100-250 KB vs 3-8 MB Retina PNG).
+   * For continuous watch: maxWidth=1024, quality=75 (~60-120 KB).
+   */
+  public async captureCompressedJpeg(options?: {
+    maxWidth?: number;
+    quality?: number;
+  }): Promise<CompressedScreenshot> {
+    const maxWidth = options?.maxWidth ?? 1440;
+    const quality = options?.quality ?? 82;
+
+    const rawPng =
+      process.platform === "darwin"
+        ? await this.captureScreenshotMac()
+        : await this.captureScreenshotWindows();
+
+    let img = nativeImage.createFromBuffer(rawPng);
+    const size = img.getSize();
+    if (size.width > maxWidth && maxWidth > 0) {
+      const targetHeight = Math.round((size.height * maxWidth) / size.width);
+      img = img.resize({
+        width: maxWidth,
+        height: targetHeight,
+        quality: "good",
+      });
+    }
+
+    const finalSize = img.getSize();
+    const jpegBuffer = img.toJPEG(quality);
+    const hash = crypto.createHash("sha1").update(jpegBuffer).digest("hex");
+
+    // Fast visual change score using a tiny 32x18 raw thumbnail bitmap
+    const thumb = img.resize({ width: 32, height: 18, quality: "good" });
+    const thumbBytes = thumb.toBitmap();
+    let changeScore = 100;
+    if (this.lastThumbBytes && this.lastThumbBytes.length === thumbBytes.length) {
+      let diffSum = 0;
+      // Compare RGB bytes (step 4 to skip alpha)
+      for (let i = 0; i < thumbBytes.length; i += 4) {
+        diffSum +=
+          Math.abs(thumbBytes[i] - this.lastThumbBytes[i]) +
+          Math.abs(thumbBytes[i + 1] - this.lastThumbBytes[i + 1]) +
+          Math.abs(thumbBytes[i + 2] - this.lastThumbBytes[i + 2]);
+      }
+      const pixelCount = thumbBytes.length / 4;
+      changeScore = diffSum / (pixelCount * 3); // average per-channel delta (0..255)
+    }
+    this.lastThumbBytes = thumbBytes;
+
+    return {
+      buffer: jpegBuffer,
+      base64: jpegBuffer.toString("base64"),
+      mimeType: "image/jpeg",
+      width: finalSize.width,
+      height: finalSize.height,
+      bytes: jpegBuffer.length,
+      changeScore,
+      hash,
+    };
+  }
+
+  public resetChangeDetection(): void {
+    this.lastThumbBytes = null;
   }
 
   private async captureScreenshotWindows(): Promise<Buffer> {

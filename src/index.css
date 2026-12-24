@@ -40,3 +40,10 @@
     @apply bg-background text-foreground;
   } */
 }
+
+/* Keep mouse cursor as the default arrow everywhere (buttons, drag bar, inputs, text) */
+*,
+*::before,
+*::after {
+  cursor: default !important;
+}

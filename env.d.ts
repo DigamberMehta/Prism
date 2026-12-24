@@ -4,6 +4,33 @@
 interface Window {
   __IS_INITIALIZED__: boolean;
   electronAPI: {
+    setSettingsOpen: (open: boolean) => Promise<void>;
+    getShortcuts: () => Promise<{ success: boolean; bindings: Record<string, string> | null }>;
+    setShortcuts: (
+      bindings: Record<string, string>
+    ) => Promise<{ success: boolean; bindings?: Record<string, string>; error?: string }>;
+    resetShortcuts: () => Promise<{
+      success: boolean;
+      bindings?: Record<string, string>;
+      error?: string;
+    }>;
+    setShortcutCaptureMode: (active: boolean) => Promise<{ success: boolean }>;
+    onShortcutsUpdated: (
+      callback: (bindings: Record<string, string>) => void
+    ) => () => void;
+    getApiPinStatus: () => Promise<{ success: boolean; status: any }>;
+    setApiPin: (pin: string) => Promise<{ success: boolean; status: any; error?: string }>;
+    verifyApiPin: (pin: string) => Promise<{ success: boolean; status: any; error?: string }>;
+    changeApiPin: (payload: {
+      currentPin: string;
+      newPin: string;
+    }) => Promise<{ success: boolean; status: any; error?: string }>;
+    removeApiPin: (currentPin: string) => Promise<{ success: boolean; status: any; error?: string }>;
+    lockApiPin: () => Promise<{ success: boolean; status: any }>;
+    log: (message: string) => Promise<{ success: boolean; error?: string }>;
+    quitApplication: () => Promise<{ success: boolean; error?: string }>;
+    onRecordingStopped: (callback: () => void) => () => void;
+    onLogToggle: (callback: () => void) => () => void;
     updateContentDimensions: (dimensions: {
       width: number;
       height: number;
@@ -46,6 +73,12 @@ interface Window {
     getStoreValue: (key: string) => Promise<any>;
     setStoreValue: (key: string, value: any) => Promise<void>;
     setApiConfig: (config: {
+      customModels?: Record<"ai" | "live", { value: string; label: string }[]>;
+      liveModel?: string;
+      liveAudioMode?: "system" | "mixed";
+      thinkingLevel?: string;
+      maxOutputTokens?: number;
+      silenceThreshold?: number;
       apiKey: string;
       model: string;
     }) => Promise<{ success: boolean; error?: string }>;
@@ -53,6 +86,7 @@ interface Window {
       success: boolean;
       apiKey?: string;
       model?: string;
+      silenceThreshold?: number;
       provider?: string;
       error?: string;
     }>;

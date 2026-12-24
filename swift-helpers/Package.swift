@@ -1,33 +1,32 @@
-// swift-tools-version: 5.5
+// swift-tools-version: 5.9
+import Foundation
 import PackageDescription
 
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let infoPlistPath = "\(packageDir)/Info.plist"
+
 let package = Package(
-    name: "swift-helpers",
+    name: "AudioMixer",
     platforms: [
-        .macOS(.v12) // ScreenCaptureKit requires macOS 12.3+
-    ],
-    products: [
-        .executable(
-            name: "swift-helpers",
-            targets: ["ScreenFilterCLI"]
-        ),
-        .executable(
-            name: "AudioMixer",
-            targets: ["AudioMixerCLI"]
-        ),
+        .macOS("14.2")
     ],
     targets: [
         .executableTarget(
-            name: "ScreenFilterCLI",
-            dependencies: [],
-            path: ".",
-            sources: ["ScreenFilterCLI.swift"]
-        ),
-        .executableTarget(
-            name: "AudioMixerCLI",
-            dependencies: [],
-            path: ".",
-            sources: ["AudioMixerCLI.swift"]
-        ),
+            name: "AudioMixer",
+            path: "Sources/AudioMixer",
+            linkerSettings: [
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AVFAudio"),
+                .linkedFramework("Foundation"),
+                // Embed Info.plist into the CLI binary so macOS TCC can read NSAudioCaptureUsageDescription & NSMicrophoneUsageDescription
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", infoPlistPath
+                ])
+            ]
+        )
     ]
 )

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.jaehyeongpark.cass.audiomixer</string>
+  <key>CFBundleName</key>
+  <string>AudioMixer</string>
+  <key>CFBundleExecutable</key>
+  <string>AudioMixer</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1.0.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Cass needs access to your microphone to record voice instructions for AI assistance.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Cass needs access to system audio to capture audio playing on your Mac for AI assistance.</string>
+</dict>
+</plist>

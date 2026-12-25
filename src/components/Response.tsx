@@ -4,7 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import Commands from "@/components/Commands";
 import FollowUp from "@/components/FollowUp";
 import LogViewer from "@/components/LogViewer";
-import { Send, ArrowDown, Minimize2, Maximize2, X } from "lucide-react";
+import NotesPanel from "@/components/NotesPanel";
+import { Send, ArrowDown, Minimize2, Maximize2, X, StickyNote, Clock } from "lucide-react";
 import {
   MarkdownSection,
   TURN_SEPARATOR,
@@ -22,9 +23,10 @@ interface TaskResponseData {
 
 export interface ResponseProps {
   setView: (view: "initial" | "response" | "followup") => void;
-  activeTab: "response" | "logs";
-  setActiveTab: (tab: "response" | "logs") => void;
+  activeTab: "response" | "notes" | "recent" | "logs";
+  setActiveTab: (tab: "response" | "notes" | "recent" | "logs") => void;
   onToggleLogs: () => void;
+  onToggleNotes: () => void;
   onToggleResponse: () => void;
   onClosePanel: () => void;
   unreadErrors: number;
@@ -38,6 +40,7 @@ export default function Response({
   activeTab,
   setActiveTab,
   onToggleLogs,
+  onToggleNotes,
   onToggleResponse,
   onClosePanel,
   unreadErrors,
@@ -102,7 +105,9 @@ export default function Response({
   const keepPreviousRef = useRef<boolean>(keepPreviousOnFollowUp);
   keepPreviousRef.current = keepPreviousOnFollowUp;
   const pendingFollowUpQuestionRef = useRef<string | null>(null);
-  const activeTabRef = useRef<"response" | "logs">(activeTab);
+  const activeTabRef = useRef<"response" | "notes" | "recent" | "logs">(
+    activeTab,
+  );
   activeTabRef.current = activeTab;
   const [isTooltipVisible, setIsTooltipVisible] = useState(false);
   const [tooltipHeight, setTooltipHeight] = useState(0);
@@ -209,7 +214,7 @@ export default function Response({
         const cachedResponse = queryClient.getQueryData<TaskResponseData>([
           "task_response",
         ]);
-        if (!cachedResponse && activeTabRef.current !== "logs") {
+        if (!cachedResponse && activeTabRef.current === "response") {
           setView("initial");
         }
         const fallback = cachedResponse?.response || null;
@@ -528,8 +533,10 @@ export default function Response({
               view="response"
               isLoading={isLoading}
               onToggleLogs={onToggleLogs}
+              onToggleNotes={onToggleNotes}
               onToggleResponse={onToggleResponse}
               isResponseOpen={activeTab === "response"}
+              isNotesOpen={activeTab === "notes" || activeTab === "recent"}
               unreadErrors={unreadErrors}
               isLogsOpen={activeTab === "logs"}
               clickThrough={clickThrough}
@@ -545,12 +552,12 @@ export default function Response({
             onMouseEnter={handleContentMouseEnter}
             onMouseLeave={handleContentMouseLeave}
           >
-            {/* Response / Logs tabs */}
+            {/* Response / Notes / Recent / Logs tabs */}
             <div className="flex items-center gap-1 px-3 pt-2 pb-1 border-b border-border/50 flex-shrink-0 select-none">
               <button
                 type="button"
                 onClick={() => setActiveTab("response")}
-                className={`px-2.5 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
+                className={`px-2 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
                   activeTab === "response"
                     ? "bg-muted/70 text-foreground"
                     : "bg-transparent text-muted-foreground hover:text-foreground"
@@ -560,11 +567,40 @@ export default function Response({
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab("notes")}
+                className={`flex items-center gap-1 px-2 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
+                  activeTab === "notes"
+                    ? "bg-amber-500/20 text-amber-100"
+                    : "bg-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <StickyNote
+                  className={`h-3 w-3 ${activeTab === "notes" ? "text-amber-300" : ""}`}
+                />
+                <span>Notes</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("recent")}
+                className={`flex items-center gap-1 px-2 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
+                  activeTab === "recent"
+                    ? "bg-sky-500/20 text-sky-100"
+                    : "bg-transparent text-muted-foreground hover:text-foreground"
+                }`}
+                title="Recently viewed notes"
+              >
+                <Clock
+                  className={`h-3 w-3 ${activeTab === "recent" ? "text-sky-300" : ""}`}
+                />
+                <span>Recent</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => {
                   setActiveTab("logs");
                   onClearUnreadErrors();
                 }}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
+                className={`flex items-center gap-1.5 px-2 py-1 rounded-t text-[11px] font-medium transition-colors border-0 cursor-pointer ${
                   activeTab === "logs"
                     ? "bg-muted/70 text-foreground"
                     : "bg-transparent text-muted-foreground hover:text-foreground"
@@ -579,7 +615,7 @@ export default function Response({
               </button>
 
               <div className="ml-auto flex items-center gap-1">
-                {activeTab === "response" && (
+                {(activeTab === "response" || activeTab === "notes") && (
                   <>
                     <button
                       type="button"
@@ -597,42 +633,46 @@ export default function Response({
                     >
                       A+
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setMiniMode((v) => !v)}
-                      className={`flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
-                        miniMode
-                          ? "bg-sky-500/20 text-sky-200 border-sky-400/40"
-                          : "bg-muted/40 hover:bg-muted text-foreground/85 border-transparent"
-                      }`}
-                      title={
-                        miniMode
-                          ? "Mini Card ON: showing only opening spoken paragraph. Click to expand."
-                          : "Switch to Stealth Mini Card (opening spoken paragraph only)"
-                      }
-                    >
-                      {miniMode ? (
-                        <>
-                          <Maximize2 className="h-2.5 w-2.5" />
-                          <span>Full</span>
-                        </>
-                      ) : (
-                        <>
-                          <Minimize2 className="h-2.5 w-2.5" />
-                          <span>Mini</span>
-                        </>
-                      )}
-                    </button>
                   </>
                 )}
-                <span className="text-[10px] text-muted-foreground/70 pl-1">
-                  {formatAccelerator(hotkeys.toggleLogs)}
-                </span>
+                {activeTab === "response" && (
+                  <button
+                    type="button"
+                    onClick={() => setMiniMode((v) => !v)}
+                    className={`flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
+                      miniMode
+                        ? "bg-sky-500/20 text-sky-200 border-sky-400/40"
+                        : "bg-muted/40 hover:bg-muted text-foreground/85 border-transparent"
+                    }`}
+                    title={
+                      miniMode
+                        ? "Mini Card ON: showing only opening spoken paragraph. Click to expand."
+                        : "Switch to Stealth Mini Card (opening spoken paragraph only)"
+                    }
+                  >
+                    {miniMode ? (
+                      <>
+                        <Maximize2 className="h-2.5 w-2.5" />
+                        <span>Full</span>
+                      </>
+                    ) : (
+                      <>
+                        <Minimize2 className="h-2.5 w-2.5" />
+                        <span>Mini</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                {activeTab === "logs" && (
+                  <span className="text-[10px] text-muted-foreground/70 pl-1">
+                    {formatAccelerator(hotkeys.toggleLogs)}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={onClosePanel}
                   className="ml-0.5 p-0.5 rounded bg-transparent hover:bg-muted/70 text-muted-foreground hover:text-foreground border-0"
-                  title="Close panel (keeps your last answer saved)"
+                  title="Close panel (keeps your last answer and notes saved)"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -683,65 +723,75 @@ export default function Response({
               </div>
             )}
 
-            <div className="relative flex-1 min-h-0 flex flex-col">
-              <div
-                ref={scrollContainerRef}
-                onScroll={handleScroll}
-                className="rounded-lg px-4 py-3 space-y-4 max-w-full flex-1 overflow-y-auto min-h-0 select-text"
-              >
-                {activeTab === "logs" ? (
-                  <LogViewer onClearUnreadErrors={onClearUnreadErrors} />
-                ) : displayContent || isLoading ? (
-                  miniMode || answerSections.length <= 1 ? (
-                    <MarkdownSection
-                      content={displayContent}
-                      isLoading={isLoading}
-                      fontSizePx={fontSizePx}
-                      miniMode={miniMode}
-                    />
-                  ) : (
-                    <div className="space-y-3">
-                      {answerSections.map((section, idx) => (
-                        <div
-                          key={idx}
-                          id={`cass-q-${idx}`}
-                          className={
-                            idx > 0 ? "pt-3 border-t border-border/60" : ""
-                          }
-                        >
-                          <div className="text-[9px] font-semibold uppercase tracking-wide text-muted-foreground/80 mb-1 select-none">
-                            Q{idx + 1}
+            {activeTab === "notes" || activeTab === "recent" ? (
+              <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+                <NotesPanel
+                  section={activeTab}
+                  onSwitchSection={(next) => setActiveTab(next)}
+                  fontSizePx={fontSizePx}
+                />
+              </div>
+            ) : (
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                <div
+                  ref={scrollContainerRef}
+                  onScroll={handleScroll}
+                  className="rounded-lg px-4 py-3 space-y-4 max-w-full flex-1 overflow-y-auto min-h-0 select-text"
+                >
+                  {activeTab === "logs" ? (
+                    <LogViewer onClearUnreadErrors={onClearUnreadErrors} />
+                  ) : displayContent || isLoading ? (
+                    miniMode || answerSections.length <= 1 ? (
+                      <MarkdownSection
+                        content={displayContent}
+                        isLoading={isLoading}
+                        fontSizePx={fontSizePx}
+                        miniMode={miniMode}
+                      />
+                    ) : (
+                      <div className="space-y-3">
+                        {answerSections.map((section, idx) => (
+                          <div
+                            key={idx}
+                            id={`cass-q-${idx}`}
+                            className={
+                              idx > 0 ? "pt-3 border-t border-border/60" : ""
+                            }
+                          >
+                            <div className="text-[9px] font-semibold uppercase tracking-wide text-muted-foreground/80 mb-1 select-none">
+                              Q{idx + 1}
+                            </div>
+                            <MarkdownSection
+                              content={section}
+                              isLoading={false}
+                              fontSizePx={fontSizePx}
+                              miniMode={false}
+                            />
                           </div>
-                          <MarkdownSection
-                            content={section}
-                            isLoading={false}
-                            fontSizePx={fontSizePx}
-                            miniMode={false}
-                          />
-                        </div>
-                      ))}
+                        ))}
+                      </div>
+                    )
+                  ) : (
+                    <div className="text-muted-foreground italic py-3">
+                      No AI response yet. Press {formatAccelerator(hotkeys.toggleLiveAudio)} to start Live audio,{" "}
+                      {formatAccelerator(hotkeys.screenshot)} to ask with a screenshot, or type a question below.
                     </div>
-                  )
-                ) : (
-                  <div className="text-muted-foreground italic py-3">
-                    No AI response yet. Press {formatAccelerator(hotkeys.toggleLiveAudio)} to start Live audio,{" "}
-                    {formatAccelerator(hotkeys.screenshot)} to ask with a screenshot, or type a question below.
-                  </div>
+                  )}
+                </div>
+
+                {activeTab === "response" && hasNewBelow && !miniMode && (
+                  <button
+                    type="button"
+                    onClick={jumpToLatest}
+                    className="absolute bottom-2 right-3 flex items-center gap-1 px-2 py-1 rounded-full bg-emerald-500/90 hover:bg-emerald-500 text-zinc-950 text-[10px] font-semibold shadow-lg border-0"
+                    title="Jump to latest answer"
+                  >
+                    <ArrowDown className="h-3 w-3" />
+                    <span>New answer</span>
+                  </button>
                 )}
               </div>
-
-              {activeTab === "response" && hasNewBelow && !miniMode && (
-                <button
-                  type="button"
-                  onClick={jumpToLatest}
-                  className="absolute bottom-2 right-3 flex items-center gap-1 px-2 py-1 rounded-full bg-emerald-500/90 hover:bg-emerald-500 text-zinc-950 text-[10px] font-semibold shadow-lg border-0"
-                  title="Jump to latest answer"
-                >
-                  <ArrowDown className="h-3 w-3" />
-                  <span>New answer</span>
-                </button>
-              )}
-            </div>
+            )}
 
             {activeTab === "response" && !clickThrough && displayContent && (
               <div className="flex items-center gap-1 px-3 pt-1.5 flex-wrap border-t border-border/40 flex-shrink-0 select-none">

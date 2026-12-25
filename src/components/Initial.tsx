@@ -8,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 interface InitialProps {
   setView: (view: "initial" | "response" | "followup") => void;
   onToggleLogs: () => void;
+  onToggleNotes: () => void;
   onToggleResponse: () => void;
   unreadErrors: number;
   clickThrough: boolean;
@@ -17,6 +18,7 @@ interface InitialProps {
 export default function Initial({
   setView,
   onToggleLogs,
+  onToggleNotes,
   onToggleResponse,
   unreadErrors,
   clickThrough,
@@ -84,8 +86,10 @@ export default function Initial({
             onTooltipVisibilityChange={handleTooltipVisibilityChange}
             view="initial"
             onToggleLogs={onToggleLogs}
+            onToggleNotes={onToggleNotes}
             onToggleResponse={onToggleResponse}
             isResponseOpen={false}
+            isNotesOpen={false}
             unreadErrors={unreadErrors}
             clickThrough={clickThrough}
             onToggleClickThrough={onToggleClickThrough}

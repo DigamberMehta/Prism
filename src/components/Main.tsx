@@ -13,10 +13,14 @@ export default function Main() {
   const [view, setView] = useState<"initial" | "response" | "followup">(
     "initial"
   );
-  const [activeTab, setActiveTab] = useState<"response" | "logs">("response");
+  const [activeTab, setActiveTab] = useState<
+    "response" | "notes" | "recent" | "logs"
+  >("response");
   const [clickThrough, setClickThrough] = useState(false);
   const [unreadErrors, setUnreadErrors] = useState(0);
-  const activeTabRef = useRef<"response" | "logs">("response");
+  const activeTabRef = useRef<"response" | "notes" | "recent" | "logs">(
+    "response",
+  );
   activeTabRef.current = activeTab;
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -40,13 +44,27 @@ export default function Main() {
     });
   }, []);
 
+  const handleToggleNotesTab = useCallback(() => {
+    setView((currentView) => {
+      if (currentView !== "response") {
+        setActiveTab("notes");
+        return "response";
+      }
+      if (activeTabRef.current === "notes" || activeTabRef.current === "recent") {
+        return "initial";
+      }
+      setActiveTab("notes");
+      return currentView;
+    });
+  }, []);
+
   const handleToggleResponsePanel = useCallback(() => {
     setView((currentView) => {
       if (currentView !== "response") {
         setActiveTab("response");
         return "response";
       }
-      if (activeTabRef.current === "logs") {
+      if (activeTabRef.current !== "response") {
         setActiveTab("response");
         return "response";
       }
@@ -150,6 +168,7 @@ export default function Main() {
         <MemoizedInitial
           setView={setView}
           onToggleLogs={handleToggleLogsTab}
+          onToggleNotes={handleToggleNotesTab}
           onToggleResponse={handleToggleResponsePanel}
           unreadErrors={unreadErrors}
           clickThrough={clickThrough}
@@ -161,6 +180,7 @@ export default function Main() {
           activeTab={activeTab}
           setActiveTab={setActiveTab}
           onToggleLogs={handleToggleLogsTab}
+          onToggleNotes={handleToggleNotesTab}
           onToggleResponse={handleToggleResponsePanel}
           onClosePanel={handleClosePanel}
           unreadErrors={unreadErrors}

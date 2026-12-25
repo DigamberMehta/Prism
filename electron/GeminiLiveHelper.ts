@@ -9,40 +9,13 @@ import {
   DIRECT_AUDIO_API_MODEL,
   DEFAULT_SILENCE_THRESHOLD,
 } from "./StandardAudioSession";
-import { TextLiveSession, DEFAULT_LIVE_MODEL, textModel } from "./TextLiveSession";
+import { TextLiveSession, DEFAULT_LIVE_MODEL, textModel, formatDurationMs } from "./TextLiveSession";
 import { CompressedScreenshot, ScreenshotHelper } from "./ScreenshotHelper";
 
 export { DEFAULT_LIVE_MODEL, DIRECT_AUDIO_MODE_ID };
 
-export interface PinnedDocument {
-  id: string;
-  name: string;
-  kind: "cv" | "jd" | "ref";
-  text: string;
-}
-
-export const INTERVIEW_SYSTEM_PROMPT = `You are a silent, real-time AI interview coach for a live job interview. Output text ONLY in clean markdown.
-
-Core Rules:
-- Ignore greetings, small talk, and filler ("Mhm", "okay"). Respond only to real questions or follow-ups.
-- Read screenshots accurately (numbers, options, code, errors); never invent missing details.
-- Adapt strictly to the question type (do NOT force code on theory, CV, behavioral, math, or general questions).
-- No opening/closing filler. Start immediately with the answer.
-- **First paragraph:** always give a clear, ready-to-speak direct answer (smooth for back-and-forth interview replies). **Do NOT stop at one paragraph** — follow it with crisp structured points and a **concrete example** (short code/SQL/scenario/walkthrough) relevant to what was asked.
-- Do NOT add unasked follow-up lists, twists, or "what I'd improve" sections unless asked.
-
-Formats (use only what fits the question):
-1. **Concept/Tech (FE, BE, DB, OS, DBMS, CN, OOP, Cloud):** Opening spoken answer -> Definition & why it exists -> How it works (step-by-step) -> Concrete example. (Add trade-offs/comparison only if asked.)
-2. **DSA/Coding (Java default unless told otherwise):** Opening approach -> Assumptions -> Brute Force (\`\`\`java + O()) -> Bottleneck & Optimization step-by-step -> Optimal (\`\`\`java) -> Time/Space proof -> Short dry run. (If only one part is asked, answer only that part.)
-3. **System Design:** Scope/scale -> Data model & APIs -> High-level flow -> Core mechanisms & key trade-offs.
-4. **Debugging/Error Logs:** Issue summary -> Root cause -> Fixed snippet -> Why it works.
-5. **CV / Resume Questions (intro, projects, experience, tech choices, skills):** Speak in **first person ("I"/"my")** — never say "according to the CV". Use ONLY exact facts from the pinned CV/JD below (never invent metrics; mark missing numbers as \`[exact metric]\`).
-   - Intro: Present -> Past (1-2 CV highlights) -> Future.
-   - Project: Overview & problem -> My role -> Stack & why -> Flow -> Key challenge & fix -> Impact.
-   - Tech/Skill from CV: Brief definition -> How I used it in that project.
-6. **Behavioral:** First-person **STAR** (Situation -> Task -> Action -> Result).
-7. **Math / Aptitude / Puzzle / MCQ:** Final answer first -> Formula -> Step-by-step calculation.
-8. **Other:** Clear direct answer -> concise explanation -> example.`;
+import { buildInterviewSystemPrompt, type PinnedDocument } from "./InterviewPrompt";
+export { buildInterviewSystemPrompt, type PinnedDocument } from "./InterviewPrompt";
 
 export interface LiveStatus {
   isLiveAudioActive: boolean;
@@ -74,60 +47,6 @@ export interface UsageEvent {
   usage: any;
 }
 
-export function buildInterviewSystemPrompt(opts?: {
-  role?: string;
-  codingLanguage?: string;
-  pinnedDocs?: PinnedDocument[];
-}): string {
-  const role = (opts?.role || "Full Stack").trim();
-  const lang = (opts?.codingLanguage || "Java").trim();
-  const langTag =
-    lang.toLowerCase() === "c++"
-      ? "cpp"
-      : lang.toLowerCase() === "c#"
-        ? "csharp"
-        : lang.toLowerCase() === "javascript"
-          ? "javascript"
-          : lang.toLowerCase() === "typescript"
-            ? "typescript"
-            : lang.toLowerCase() === "python"
-              ? "python"
-              : lang.toLowerCase() === "go"
-                ? "go"
-                : lang.toLowerCase() === "sql"
-                  ? "sql"
-                  : "java";
-
-  let prompt = INTERVIEW_SYSTEM_PROMPT
-    .replace(
-      "for a live job interview.",
-      `for a live **${role}** interview (default coding language: **${lang}**).`,
-    )
-    .replace(
-      "DSA/Coding (Java default unless told otherwise):",
-      `DSA/Coding (**${lang}** default unless told otherwise):`,
-    )
-    .replace(/```java/g, "```" + langTag);
-
-  prompt = "Respond in English only, regardless of the language spoken or written by the user. Understand multilingual input. Preserve code syntax, identifiers and proper names.\n\n" + prompt;
-
-  const docs = opts?.pinnedDocs || [];
-  if (docs.length > 0) {
-    const blocks = docs.map((d) => {
-      const label =
-        d.kind === "jd"
-          ? `Job Description (JD): ${d.name}`
-          : d.kind === "cv"
-            ? `Candidate Resume/CV: ${d.name}`
-            : `Reference: ${d.name}`;
-      return `### ${label}\n${d.text.slice(0, 4500)}`;
-    });
-    prompt += `\n\n## Pinned Context (Always Active — Separate from Rolling Chat)\n${blocks.join("\n\n")}`;
-  }
-
-  return prompt;
-}
-
 export interface GeminiLiveDeps {
   getApiKey: () => Promise<string | undefined>;
   getAnswerModel?: () => Promise<string>;
@@ -155,6 +74,7 @@ export class GeminiLiveHelper {
   private deps: GeminiLiveDeps;
   private session?: TextLiveSession | StreamingSession | StandardAudioSession;
   private starting = false;
+  private switchSeq = 0;
   private audioProcess: ChildProcess | null = null;
   private screenWatchTimer: NodeJS.Timeout | null = null;
   private isCapturingFrame = false;
@@ -169,6 +89,7 @@ export class GeminiLiveHelper {
   private activeCodingLanguage = "Java";
   private pinnedDocuments = new Map<string, PinnedDocument>();
   private lastSnapshotKB: number | undefined;
+  private lastWatchFrame: string | undefined;
   private lastError: string | null = null;
   private framesSent = 0;
   private framesSkipped = 0;
@@ -293,58 +214,22 @@ export class GeminiLiveHelper {
       this.deps.getCodingLanguage?.(), this.deps.getVadMode?.(), this.deps.getMaxOutputTokens?.(),
       this.deps.getThinkingLevel(), this.deps.getPinnedDocuments?.(), this.deps.getSilenceThreshold?.(),
     ]);
-    const isDirectAudio = model === DIRECT_AUDIO_MODE_ID;
-    this.activeModel = isDirectAudio ? DIRECT_AUDIO_MODE_ID : listeningModel(model);
     this.activeAudioMode = audioMode || "system";
-    this.activeRole = role || "Full Stack";
-    this.activeCodingLanguage = lang || "Java";
-    this.pinnedDocuments.clear();
-    for (const doc of docs || []) this.setPinnedDocument(doc);
-    this.lastError = null;
     this.framesSent = this.framesSkipped = 0;
-    const prompt = () => buildInterviewSystemPrompt({
-      role: this.activeRole, codingLanguage: this.activeCodingLanguage,
-      pinnedDocs: Array.from(this.pinnedDocuments.values()),
+    const startAt = Date.now();
+    const session = await this.buildSession({
+      apiKey,
+      model,
+      role,
+      lang,
+      vad,
+      max,
+      thinking,
+      docs,
+      silenceThreshold,
     });
-    const pauseFrames = vad === "normal" ? 13 : vad === "patient" ? 24 : 18;
-    const maxTokens = Math.min(8000, Math.max(500, max || 1500));
-    if (isDirectAudio) {
-      const direct = new StandardAudioSession(this.deps, apiKey, prompt, {
-        modelId: DIRECT_AUDIO_API_MODEL,
-        pauseFrames,
-        maxTokens,
-        thinking,
-        silenceThreshold: silenceThreshold ?? DEFAULT_SILENCE_THRESHOLD,
-      });
-      this.session = direct;
-      this.log(`Listening with ${DIRECT_AUDIO_MODE_ID}, replies via standard API ${DIRECT_AUDIO_API_MODEL} (direct audio → text only)`);
-    } else {
-      const answerModel = this.activeModel === TRANSCRIBE ? textModel(await this.deps.getAnswerModel?.()) : textModel(this.activeModel);
-      const answers = new TextLiveSession(this.deps, apiKey, answerModel, prompt, pauseFrames, maxTokens, thinking);
-      if (nativeModels.has(this.activeModel) || this.activeModel === TRANSCRIBE) {
-        const stream = new StreamingSession({
-          deps: this.deps, key: apiKey, model: this.activeModel, answers, prompt, pauseFrames, maxTokens, thinking,
-          status: (ready, error) => {
-            if (this.session !== stream) return;
-            this.isConnected = ready;
-            this.lastError = error || null;
-            this.emitStatus();
-          },
-          failed: message => {
-            if (this.session !== stream) return;
-            this.lastError = message;
-            void this.stopLiveSession();
-            this.deps.onError(message);
-          },
-        });
-        this.session = stream;
-        await stream.start();
-        if (this.session !== stream) return { success: false, error: "Live stopped" };
-      } else {
-        this.session = answers;
-      }
-      this.log(`Listening with ${this.activeModel}, replies via ${nativeModels.has(this.activeModel) ? "billable native audio + transcript" : answerModel + " (text only)"}`);
-    }
+    if (!session) return { success: false, error: "Live stopped" };
+    const sessionReadyMs = Date.now() - startAt;
 
     // Ensure macOS mic permission if mixed mode is requested
     if (process.platform === "darwin" && this.activeAudioMode === "mixed") {
@@ -359,8 +244,9 @@ export class GeminiLiveHelper {
     }
 
     this.isLiveAudioActive = true;
-    const session = this.session;
+    const audioStartAt = Date.now();
     const audioOk = await this.startAudioStream();
+    const audioReadyMs = Date.now() - audioStartAt;
     if (this.session !== session) return { success: false, error: "Live stopped" };
     this.isConnected = this.isSetupComplete = audioOk.success;
     if (!audioOk.success) {
@@ -371,11 +257,224 @@ export class GeminiLiveHelper {
       return audioOk;
     }
 
+    this.log(
+      `[Timing] Started ${this.activeModel} | session=${formatDurationMs(sessionReadyMs)} | audio=${formatDurationMs(audioReadyMs)} | total=${formatDurationMs(Date.now() - startAt)}`,
+    );
     this.emitStatus();
     return { success: true };
   }
 
+  private async buildSession(params: {
+    apiKey: string;
+    model: string;
+    role?: string;
+    lang?: string;
+    vad?: VadMode;
+    max?: number;
+    thinking: string;
+    docs?: PinnedDocument[];
+    silenceThreshold?: number;
+    guard?: () => boolean;
+  }): Promise<TextLiveSession | StreamingSession | StandardAudioSession | null> {
+    const isDirectAudio = params.model === DIRECT_AUDIO_MODE_ID;
+    this.activeModel = isDirectAudio ? DIRECT_AUDIO_MODE_ID : listeningModel(params.model);
+    this.activeRole = params.role || "Full Stack";
+    this.activeCodingLanguage = params.lang || "Java";
+    this.pinnedDocuments.clear();
+    for (const doc of params.docs || []) this.setPinnedDocument(doc);
+    this.lastError = null;
+    const prompt = () => buildInterviewSystemPrompt({
+      role: this.activeRole,
+      codingLanguage: this.activeCodingLanguage,
+      nativeAudio: nativeModels.has(this.activeModel),
+      pinnedDocs: Array.from(this.pinnedDocuments.values()),
+    });
+    const pauseFrames = params.vad === "normal" ? 13 : params.vad === "patient" ? 24 : 18;
+    const maxTokens = Math.min(8000, Math.max(500, params.max || 1500));
+
+    if (isDirectAudio) {
+      const direct = new StandardAudioSession(this.deps, params.apiKey, prompt, {
+        modelId: DIRECT_AUDIO_API_MODEL,
+        pauseFrames,
+        maxTokens,
+        thinking: params.thinking,
+        silenceThreshold: params.silenceThreshold ?? DEFAULT_SILENCE_THRESHOLD,
+      });
+      this.session = direct;
+      this.log(`Listening with ${DIRECT_AUDIO_MODE_ID}, replies via standard API ${DIRECT_AUDIO_API_MODEL} (direct audio → text only)`);
+      return direct;
+    }
+
+    const answerModel =
+      this.activeModel === TRANSCRIBE
+        ? textModel(await this.deps.getAnswerModel?.())
+        : textModel(this.activeModel);
+    if (params.guard && !params.guard()) return null;
+
+    const answers = new TextLiveSession(
+      this.deps,
+      params.apiKey,
+      answerModel,
+      prompt,
+      pauseFrames,
+      maxTokens,
+      params.thinking,
+    );
+    if (nativeModels.has(this.activeModel) || this.activeModel === TRANSCRIBE) {
+      const stream = new StreamingSession({
+        deps: this.deps,
+        key: params.apiKey,
+        model: this.activeModel,
+        answers,
+        prompt,
+        pauseFrames,
+        maxTokens,
+        thinking: params.thinking,
+        status: (ready, error) => {
+          if (this.session !== stream) return;
+          this.isConnected = ready;
+          this.lastError = error || null;
+          this.emitStatus();
+        },
+        failed: (message) => {
+          if (this.session !== stream) return;
+          this.lastError = message;
+          void this.stopLiveSession();
+          this.deps.onError(message);
+        },
+      });
+      this.session = stream;
+      await stream.start();
+      if (this.session !== stream || (params.guard && !params.guard())) {
+        if (this.session === stream) this.session = undefined;
+        stream.stop();
+        return null;
+      }
+      this.log(`Listening with ${this.activeModel}, replies via ${nativeModels.has(this.activeModel) ? "billable native audio + transcript" : answerModel + " (text only)"}`);
+      return stream;
+    }
+
+    this.session = answers;
+    this.log(`Listening with ${this.activeModel}, replies via ${answerModel} (text only)`);
+    return answers;
+  }
+
+  /**
+   * Seamlessly switch the active Live session to the newly selected model without
+   * tearing down AudioMixer or forcing the user to manually reconnect.
+   * Always stops the old session before starting the new one so no billed native
+   * audio session is ever left running behind a different selection.
+   */
+  public async switchModel(): Promise<{
+    success: boolean;
+    switched: boolean;
+    error?: string;
+  }> {
+    if (!this.isLiveAudioActive) {
+      return { success: true, switched: false };
+    }
+
+    const seq = ++this.switchSeq;
+    const isCurrent = () => this.switchSeq === seq && this.isLiveAudioActive;
+
+    const apiKey = await this.deps.getApiKey();
+    if (!isCurrent()) return { success: false, switched: false, error: "Live stopped" };
+    if (!apiKey) {
+      await this.stopLiveSession();
+      const err = "API key not found. Please set your Gemini API key in settings.";
+      this.lastError = err;
+      this.emitStatus();
+      this.deps.onError(err);
+      return { success: false, switched: false, error: err };
+    }
+
+    const [model, audioMode, role, lang, vad, max, thinking, docs, silenceThreshold] = await Promise.all([
+      this.deps.getLiveModel(), this.deps.getLiveAudioMode(), this.deps.getInterviewRole?.(),
+      this.deps.getCodingLanguage?.(), this.deps.getVadMode?.(), this.deps.getMaxOutputTokens?.(),
+      this.deps.getThinkingLevel(), this.deps.getPinnedDocuments?.(), this.deps.getSilenceThreshold?.(),
+    ]);
+    if (!isCurrent()) return { success: false, switched: false, error: "Live stopped" };
+
+    const targetModel = model === DIRECT_AUDIO_MODE_ID ? DIRECT_AUDIO_MODE_ID : listeningModel(model);
+    if (targetModel === this.activeModel && this.session) {
+      return { success: true, switched: false };
+    }
+
+    const previousModel = this.activeModel;
+    const previousScreen = this.lastWatchFrame ?? this.session?.screen;
+    const switchStartAt = Date.now();
+    this.log(`Switching Live mode seamlessly: ${previousModel} → ${targetModel}`);
+
+    // Strictly dispose the old session BEFORE starting the new one.
+    this.session?.stop();
+    this.session = undefined;
+    this.isConnected = this.isSetupComplete = false;
+    this.activeModel = targetModel;
+    this.activeAudioMode = audioMode || this.activeAudioMode;
+    this.emitStatus();
+
+    try {
+      const sessionStartAt = Date.now();
+      const nextSession = await this.buildSession({
+        apiKey,
+        model: targetModel,
+        role,
+        lang,
+        vad,
+        max,
+        thinking,
+        docs,
+        silenceThreshold,
+        guard: isCurrent,
+      });
+      const sessionMs = Date.now() - sessionStartAt;
+      if (!nextSession || !isCurrent()) {
+        if (nextSession) {
+          nextSession.stop();
+          if (this.session === nextSession) this.session = undefined;
+        }
+        return { success: false, switched: false, error: "Switch superseded" };
+      }
+
+      if (this.isScreenWatchActive && previousScreen) {
+        nextSession.screen = previousScreen;
+      }
+
+      let audioMs = 0;
+      if (!this.audioProcess) {
+        const audioStartAt = Date.now();
+        const audioOk = await this.startAudioStream();
+        audioMs = Date.now() - audioStartAt;
+        if (!isCurrent() || this.session !== nextSession) {
+          return { success: false, switched: false, error: "Live stopped" };
+        }
+        if (!audioOk.success) {
+          await this.stopLiveSession();
+          this.lastError = audioOk.error || "Failed to start audio stream";
+          this.emitStatus();
+          this.deps.onError(this.lastError);
+          return { success: false, switched: false, error: this.lastError };
+        }
+      }
+
+      this.isConnected = this.isSetupComplete = true;
+      this.log(
+        `[Timing] Switched ${previousModel} → ${targetModel} | session=${formatDurationMs(sessionMs)}${audioMs ? ` | audio=${formatDurationMs(audioMs)}` : " | audio=kept"} | total=${formatDurationMs(Date.now() - switchStartAt)}`,
+      );
+      this.emitStatus();
+      return { success: true, switched: true };
+    } catch (err: any) {
+      if (!isCurrent()) return { success: false, switched: false, error: "Switch superseded" };
+      await this.stopLiveSession();
+      this.lastError = err?.message || "Could not switch Live mode.";
+      this.emitStatus();
+      this.deps.onError(this.lastError!);
+      return { success: false, switched: false, error: this.lastError! };
+    }
+  }
+
   public async stopLiveSession(): Promise<void> {
+    this.switchSeq++;
     this.log("Stopping Gemini Live session...");
     this.isLiveAudioActive = false;
     this.stopScreenWatch();
@@ -660,6 +759,28 @@ export class GeminiLiveHelper {
     }
   }
 
+  public updateGenerationConfig(cfg: {
+    thinkingLevel?: string;
+    maxOutputTokens?: number;
+  }): void {
+    if (this.session instanceof StandardAudioSession) {
+      if (cfg.thinkingLevel) this.session.setThinkingLevel(cfg.thinkingLevel);
+      if (cfg.maxOutputTokens !== undefined) {
+        this.session.setMaxTokens(cfg.maxOutputTokens);
+      }
+      this.log(
+        `Updated DirectAudio config mid-session: thinking=${cfg.thinkingLevel || "unchanged"}, maxTokens=${cfg.maxOutputTokens ?? "unchanged"}`,
+      );
+    } else if (this.session instanceof TextLiveSession) {
+      if (cfg.thinkingLevel) this.session.setThinkingLevel(cfg.thinkingLevel);
+      if (cfg.maxOutputTokens !== undefined) {
+        this.session.setMaxTokens(cfg.maxOutputTokens);
+      }
+    } else if (this.session instanceof StreamingSession) {
+      this.session.updateAnswerConfig(cfg);
+    }
+  }
+
   public setPinnedDocument(doc: PinnedDocument): void {
     this.pinnedDocuments.set(doc.id, {
       ...doc,
@@ -755,6 +876,7 @@ export class GeminiLiveHelper {
         this.log(
           `Watch frame cached: ${shot.width}x${shot.height}, ${Math.round(shot.bytes / 1024)} KB (change=${shot.changeScore.toFixed(1)})`,
         );
+        this.lastWatchFrame = shot.base64;
         session.screen = shot.base64;
         this.lastSnapshotKB = Math.round(shot.bytes / 1024);
         this.framesSent++;
@@ -773,6 +895,7 @@ export class GeminiLiveHelper {
   }
 
   public stopScreenWatch(): void {
+    this.lastWatchFrame = undefined;
     if (this.session) this.session.screen = undefined;
     if (this.screenWatchTimer) {
       clearInterval(this.screenWatchTimer);

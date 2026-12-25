@@ -1,7 +1,7 @@
 import WebSocket from "ws";
 import type { Part } from "@google/generative-ai";
 import type { GeminiLiveDeps } from "./GeminiLiveHelper";
-import { isFiller, TextLiveSession, textModel } from "./TextLiveSession";
+import { formatDurationMs, isFiller, TextLiveSession, textModel } from "./TextLiveSession";
 
 export const TRANSCRIBE = "gemini-transcribe-live-1";
 export const nativeModels = new Set(["gemini-4-live", "gemini-live-1", "gemini-3.8-live"]);
@@ -46,6 +46,15 @@ export class StreamingSession {
   private latestImage?: string;
   private readonly transcribe: boolean;
   private settle?: (error?: string) => void;
+  // Timing telemetry
+  private connectStartAt = 0;
+  private wsOpenAt = 0;
+  private isResumeConnect = false;
+  private speechEndAt?: number;
+  private firstInputTranscriptAt?: number;
+  private lastInputTranscriptAt?: number;
+  private turnOriginAt?: number;
+  private firstOutputAt?: number;
 
   constructor(private opts: Options) {
     this.transcribe = opts.model === TRANSCRIBE;
@@ -87,12 +96,18 @@ export class StreamingSession {
 
   private connect() {
     if (this.stopped || this.socket) return;
+    this.isResumeConnect = Boolean(this.standby || this.handle);
     this.standby = false;
+    this.connectStartAt = Date.now();
+    this.wsOpenAt = 0;
     const ws = new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + encodeURIComponent(this.opts.key));
     this.socket = ws;
     this.timer = setTimeout(() => ws.terminate(), 12000);
     ws.on("open", () => {
-      if (this.socket === ws) ws.send(JSON.stringify({setup: this.setup()}));
+      if (this.socket === ws) {
+        this.wsOpenAt = Date.now();
+        ws.send(JSON.stringify({setup: this.setup()}));
+      }
     });
     ws.on("error", () => this.opts.deps.log?.("Live connection error"));
     ws.on("message", data => {
@@ -102,6 +117,12 @@ export class StreamingSession {
       if (msg.error) return this.fail(msg.error.message || "Live API error");
       if (msg.setupComplete) {
         clearTimeout(this.timer);
+        const now = Date.now();
+        const wsOpenMs = this.wsOpenAt ? this.wsOpenAt - this.connectStartAt : 0;
+        const setupMs = this.wsOpenAt ? now - this.wsOpenAt : 0;
+        this.opts.deps.log?.(
+          `[Timing][LiveWS] ${this.opts.model} ${this.isResumeConnect ? "resume" : "setup"} | wsOpen=${formatDurationMs(wsOpenMs)} | setup=${formatDurationMs(setupMs)} | total=${formatDurationMs(now - this.connectStartAt)}`,
+        );
         this.ready = true;
         this.standby = false;
         this.retries = 0;
@@ -185,13 +206,43 @@ export class StreamingSession {
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
-    if (!combined || isFiller(combined)) return;
-    this.opts.answers.enqueue({ question: combined });
+    if (!combined || isFiller(combined)) {
+      this.speechEndAt = undefined;
+      this.firstInputTranscriptAt = undefined;
+      this.lastInputTranscriptAt = undefined;
+      return;
+    }
+    const now = Date.now();
+    const speechEndAt = this.speechEndAt;
+    const lastTrAt = this.lastInputTranscriptAt;
+    const transcriptMs =
+      speechEndAt !== undefined && lastTrAt !== undefined && lastTrAt >= speechEndAt
+        ? lastTrAt - speechEndAt
+        : undefined;
+    const coalesceMs = lastTrAt !== undefined ? Math.max(0, now - lastTrAt) : undefined;
+    this.speechEndAt = undefined;
+    this.firstInputTranscriptAt = undefined;
+    this.lastInputTranscriptAt = undefined;
+    this.opts.answers.enqueue({
+      question: combined,
+      timing: {
+        source: "Transcribe→Answer",
+        enqueuedAt: now,
+        speechEndAt,
+        transcriptMs,
+        coalesceMs,
+      },
+    });
   }
 
   private receive(content: any) {
     const input = content.inputTranscription?.text?.trim();
     if (input) {
+      const now = Date.now();
+      if (this.firstInputTranscriptAt === undefined) {
+        this.firstInputTranscriptAt = now;
+      }
+      this.lastInputTranscriptAt = now;
       if (this.transcribe) {
         if (isFiller(input) && this.transcriptChunks.length === 0) return;
         const last = this.transcriptChunks[this.transcriptChunks.length - 1];
@@ -218,16 +269,65 @@ export class StreamingSession {
     if (this.transcribe) return;
     const text = content.outputTranscription?.text;
     if (text) {
-      if (!this.partial) this.opts.deps.onTurnStart();
+      if (!this.partial) {
+        const now = Date.now();
+        this.firstOutputAt = now;
+        const origin = this.turnOriginAt ?? this.speechEndAt ?? this.firstInputTranscriptAt;
+        const ttftLabel =
+          origin !== undefined && now >= origin
+            ? `ttft=${formatDurationMs(now - origin)}`
+            : "ttft=unknown";
+        this.opts.deps.log?.(
+          `[Timing][LiveWS] ${this.opts.model} firstToken | ${ttftLabel}`,
+        );
+        this.opts.deps.onTurnStart();
+      }
       this.partial += text;
       this.opts.deps.onTextChunk(this.partial);
     }
-    if (content.turnComplete || content.interrupted) this.finishTurn();
+    if (content.turnComplete || content.interrupted) this.finishTurn(Boolean(content.interrupted));
   }
 
-  private finishTurn() {
-    if (this.partial) this.opts.deps.onTurnComplete(this.partial);
+  private finishTurn(interrupted = false) {
+    const now = Date.now();
+    const origin = this.turnOriginAt ?? this.speechEndAt ?? this.firstInputTranscriptAt;
+    if (this.partial) {
+      const sttMs =
+        this.speechEndAt !== undefined &&
+        this.firstInputTranscriptAt !== undefined &&
+        this.firstInputTranscriptAt >= this.speechEndAt
+          ? this.firstInputTranscriptAt - this.speechEndAt
+          : undefined;
+      const ttftMs =
+        origin !== undefined && this.firstOutputAt !== undefined && this.firstOutputAt >= origin
+          ? this.firstOutputAt - origin
+          : undefined;
+      const streamMs =
+        this.firstOutputAt !== undefined ? now - this.firstOutputAt : 0;
+      const totalMs = origin !== undefined ? now - origin : undefined;
+      const parts = [
+        sttMs !== undefined ? `stt=${formatDurationMs(sttMs)}` : "",
+        ttftMs !== undefined ? `ttft=${formatDurationMs(ttftMs)}` : "",
+        `stream=${formatDurationMs(streamMs)}`,
+        totalMs !== undefined ? `total=${formatDurationMs(totalMs)}` : "",
+        `out=${this.partial.length}ch`,
+        interrupted ? "interrupted" : "",
+      ].filter(Boolean);
+      this.opts.deps.log?.(
+        `[Timing][LiveWS] ${this.opts.model} turn | ${parts.join(" | ")}`,
+      );
+      this.opts.deps.onTurnComplete(this.partial);
+    } else if (origin !== undefined) {
+      this.opts.deps.log?.(
+        `[Timing][LiveWS] ${this.opts.model} turn | empty (no outputTranscription) | elapsed=${formatDurationMs(now - origin)}${interrupted ? " | interrupted" : ""}`,
+      );
+    }
     this.partial = "";
+    this.turnOriginAt = undefined;
+    this.speechEndAt = undefined;
+    this.firstInputTranscriptAt = undefined;
+    this.lastInputTranscriptAt = undefined;
+    this.firstOutputAt = undefined;
     this.flushPending();
   }
 
@@ -278,6 +378,8 @@ export class StreamingSession {
       : this.opts.pauseFrames + 2;
     if (rms < 0.008 && ++this.quiet >= endPause) {
       this.speaking = false;
+      this.speechEndAt = Date.now();
+      this.turnOriginAt = this.speechEndAt;
       this.send({realtimeInput:{audioStreamEnd:true}});
       if (this.transcribe && this.transcriptChunks.length > 0) {
         this.scheduleTranscriptFlush(350);
@@ -317,11 +419,18 @@ export class StreamingSession {
     const parts: Part[] = [];
     if (turn.image) parts.push({inlineData:{mimeType:"image/jpeg",data:turn.image}});
     if (turn.question) parts.push({text:turn.question});
+    this.turnOriginAt = Date.now();
+    this.firstOutputAt = undefined;
     this.send({clientContent:{turns:[{role:"user",parts}],turnComplete:true}});
   }
 
   preferences() {
     if (!this.transcribe) this.send({clientContent:{turns:[{role:"user",parts:[{text:this.opts.prompt()}]}],turnComplete:false}});
+  }
+
+  updateAnswerConfig(cfg: { thinkingLevel?: string; maxOutputTokens?: number }) {
+    if (cfg.thinkingLevel) this.opts.answers.setThinkingLevel(cfg.thinkingLevel);
+    if (cfg.maxOutputTokens !== undefined) this.opts.answers.setMaxTokens(cfg.maxOutputTokens);
   }
 
   private disconnect() {
@@ -343,6 +452,11 @@ export class StreamingSession {
     this.partial = "";
     this.speaking = false;
     this.quiet = 0;
+    this.speechEndAt = undefined;
+    this.firstInputTranscriptAt = undefined;
+    this.lastInputTranscriptAt = undefined;
+    this.turnOriginAt = undefined;
+    this.firstOutputAt = undefined;
   }
   reset() {
     this.opts.answers.reset();

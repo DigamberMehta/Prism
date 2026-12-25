@@ -13,6 +13,7 @@ import {
   Plus,
   X,
   MessageSquare,
+  StickyNote,
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import Tooltip from "./shared/Tooltip";
@@ -60,8 +61,10 @@ interface CommandsProps {
   view: "initial" | "response" | "followup";
   isLoading?: boolean;
   onToggleLogs?: () => void;
+  onToggleNotes?: () => void;
   onToggleResponse?: () => void;
   isResponseOpen?: boolean;
+  isNotesOpen?: boolean;
   unreadErrors?: number;
   isLogsOpen?: boolean;
   clickThrough?: boolean;
@@ -73,8 +76,10 @@ export default function Commands({
   view,
   isLoading = false,
   onToggleLogs,
+  onToggleNotes,
   onToggleResponse,
   isResponseOpen = false,
+  isNotesOpen = false,
   unreadErrors = 0,
   isLogsOpen = false,
   clickThrough = false,
@@ -721,7 +726,7 @@ export default function Commands({
     <div ref={toolbarOuterRef} className="select-none">
       <div className="pt-2 w-fit">
         <div
-          className="relative z-[150] text-xs text-foreground backdrop-blur-md bg-background/80 rounded-lg py-1 px-2 flex items-center justify-start gap-1"
+          className="relative z-[150] text-xs text-foreground backdrop-blur-md bg-background/80 rounded-lg py-1 px-1.5 flex items-center justify-start gap-0.5"
           style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
           onMouseEnter={handleMicrophoneMouseEnter}
           onMouseLeave={handleMicrophoneMouseLeave}
@@ -819,7 +824,7 @@ export default function Commands({
           </button>
 
           <button
-            className={`relative flex items-center gap-1 rounded px-2 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
+            className={`relative flex items-center gap-1 rounded px-1.5 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
               isResponseOpen
                 ? "bg-muted/70"
                 : "bg-transparent hover:bg-muted/50"
@@ -841,7 +846,31 @@ export default function Commands({
           </button>
 
           <button
-            className={`relative flex items-center gap-1 rounded px-2 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
+            className={`relative flex items-center gap-1 rounded px-1.5 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
+              isNotesOpen
+                ? "bg-amber-500/20 text-amber-100"
+                : "bg-transparent hover:bg-muted/50"
+            }`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onToggleNotes?.();
+            }}
+            type="button"
+            title={
+              isNotesOpen
+                ? "Close Notes panel"
+                : "Open Notes & Recently Viewed panel"
+            }
+          >
+            <StickyNote
+              className={`h-3 w-3 ${isNotesOpen ? "text-amber-300" : ""}`}
+            />
+            <span className="text-xs leading-none truncate">Notes</span>
+          </button>
+
+          <button
+            className={`relative flex items-center gap-1 rounded px-1.5 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
               isLogsOpen
                 ? "bg-muted/70"
                 : "bg-transparent hover:bg-muted/50"
@@ -883,10 +912,10 @@ export default function Commands({
             </div>
           </button>
 
-          <div className="mx-2 h-4 w-px bg-border" />
+          <div className="mx-1 h-4 w-px bg-border" />
 
           <button
-            className={`relative flex items-center gap-1 rounded px-2 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
+            className={`relative flex items-center gap-1 rounded px-1.5 py-1.5 transition-colors cursor-pointer border-0 text-foreground ${
               clickThrough
                 ? "bg-amber-500/25 text-amber-200 hover:bg-amber-500/35"
                 : "bg-transparent hover:bg-muted/50"
@@ -907,7 +936,7 @@ export default function Commands({
           </button>
 
           <button
-            className="flex items-center gap-1 rounded px-2 py-1.5 transition-colors cursor-grab active:cursor-grabbing hover:bg-muted/50 bg-transparent border-0 text-foreground select-none"
+            className="flex items-center gap-1 rounded px-1 py-1.5 transition-colors cursor-grab active:cursor-grabbing hover:bg-muted/50 bg-transparent border-0 text-foreground select-none"
             onMouseDown={(e) => startDrag(e, true)}
             type="button"
             title="Drag anywhere on toolbar to move window (or press ⌘ + Arrow keys)"
@@ -960,7 +989,7 @@ export default function Commands({
                 onToggle={handleDropdownToggle}
                 onClose={handleDropdownClose}
                 onChange={(liveModel) => updateQuickConfig({ liveModel })}
-                title={modeDescription(quickConfig.liveModel) + " · Changing modes stops Live. Start it again to use the selection."}
+                title={modeDescription(quickConfig.liveModel) + " · Switches Live automatically without disconnecting."}
               />
             </div>
 

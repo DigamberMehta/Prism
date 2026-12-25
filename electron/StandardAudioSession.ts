@@ -1,5 +1,6 @@
 import { GoogleGenerativeAI, type Part } from "@google/generative-ai";
 import type { GeminiLiveDeps } from "./GeminiLiveHelper";
+import { formatDurationMs } from "./TextLiveSession";
 
 export const DIRECT_AUDIO_MODE_ID = "gemini-3.8-flash-direct";
 export const DIRECT_AUDIO_API_MODEL = "gemini-3.8-flash";
@@ -30,6 +31,7 @@ interface Turn {
   seqRange?: [number, number];
   timestampRange?: [number, number];
   image?: string;
+  enqueuedAt?: number;
 }
 
 // AudioMixer outputs mono, 16 kHz, 16-bit signed little-endian PCM.
@@ -180,6 +182,16 @@ export class StandardAudioSession {
 
   public setPauseFrames(frames: number): void {
     this.pauseFrames = Math.max(6, frames);
+  }
+
+  public setThinkingLevel(level: string): void {
+    if (!level) return;
+    this.thinking = level;
+  }
+
+  public setMaxTokens(tokens: number): void {
+    if (!Number.isFinite(tokens)) return;
+    this.maxTokens = Math.min(8000, Math.max(500, Math.round(tokens)));
   }
 
   public getMetrics(): DirectAudioMetrics {
@@ -358,7 +370,11 @@ export class StandardAudioSession {
       this.deps.log?.("[DirectAudio] Queue full — skipped oldest pending input.");
       this.queue.shift();
     }
-    this.queue.push({ ...turn, image: turn.image ?? this.screen });
+    this.queue.push({
+      ...turn,
+      image: turn.image ?? this.screen,
+      enqueuedAt: turn.enqueuedAt ?? Date.now(),
+    });
     this.runNext();
     return true;
   }
@@ -401,13 +417,22 @@ export class StandardAudioSession {
     const controller = new AbortController();
     this.currentAbort = controller;
     let emittedAnyText = false;
+    const runStartAt = Date.now();
+    const queueMs = runStartAt - (turn.enqueuedAt ?? runStartAt);
+    let retriesUsed = 0;
+    let backoffTotalMs = 0;
 
     try {
       const answer = await this.executeWithRetry(
         turn,
+        queueMs,
         controller.signal,
         () => {
           emittedAnyText = true;
+        },
+        (backoffMs) => {
+          retriesUsed++;
+          backoffTotalMs += backoffMs;
         },
       );
 
@@ -415,9 +440,6 @@ export class StandardAudioSession {
 
       const trimmed = answer.trim();
       if (/^\[?skip\]?[.!]?$/i.test(trimmed) || !trimmed) {
-        this.deps.log?.(
-          "[DirectAudio] Ignored silence/filler/non-question utterance.",
-        );
         return;
       }
 
@@ -435,8 +457,15 @@ export class StandardAudioSession {
       this.metrics.utterancesFailed++;
       const message =
         err?.message || "Direct audio request failed. Listener stays active.";
+      const clipPart = turn.audioDurationMs
+        ? `clip=${formatDurationMs(turn.audioDurationMs)} | `
+        : "";
+      const retryPart =
+        retriesUsed > 0
+          ? ` | retries=${retriesUsed} (backoff=${formatDurationMs(backoffTotalMs)})`
+          : "";
       this.deps.log?.(
-        `[DirectAudio] [ERROR] ${message}${emittedAnyText ? " (partial stream received)" : ""}`,
+        `[Timing][DirectAudio] FAIL | ${this.modelId} | ${clipPart}queue=${formatDurationMs(queueMs)} | total=${formatDurationMs(Date.now() - runStartAt)}${retryPart} | ${message}${emittedAnyText ? " (partial stream received)" : ""}`,
       );
       this.deps.onError(message);
     } finally {
@@ -462,10 +491,13 @@ export class StandardAudioSession {
 
   private async executeWithRetry(
     turn: Turn,
+    queueMs: number,
     outerSignal: AbortSignal,
     onFirstText: () => void,
+    onRetry: (backoffMs: number) => void,
   ): Promise<string> {
     let lastError: any;
+    let totalBackoffMs = 0;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       outerSignal.throwIfAborted();
@@ -482,6 +514,9 @@ export class StandardAudioSession {
       try {
         const answer = await this.streamTurn(
           turn,
+          queueMs,
+          attempt,
+          totalBackoffMs,
           attemptController.signal,
           () => {
             streamedAny = true;
@@ -503,6 +538,8 @@ export class StandardAudioSession {
 
         this.metrics.retriesAttempted++;
         const delayMs = 500 * Math.pow(3, attempt); // 500ms, 1500ms
+        totalBackoffMs += delayMs;
+        onRetry(delayMs);
         this.deps.log?.(
           `[DirectAudio] Transient failure (${err?.message || err}) — retrying attempt ${attempt + 2}/${this.maxRetries + 1} in ${delayMs}ms`,
         );
@@ -536,9 +573,13 @@ export class StandardAudioSession {
 
   private async streamTurn(
     turn: Turn,
+    queueMs: number,
+    attempt: number,
+    backoffMs: number,
     signal: AbortSignal,
     onFirstText: () => void,
   ): Promise<string> {
+    const prepStart = Date.now();
     const generationConfig: Record<string, any> = {
       responseModalities: ["TEXT"],
       maxOutputTokens: this.maxTokens,
@@ -573,11 +614,17 @@ export class StandardAudioSession {
       });
     }
 
+    let wavBytes = 0;
+    let encodeMs = 0;
     if (turn.audio) {
+      const encStart = Date.now();
+      const wavBase64 = encodePcm16ToWavBase64(turn.audio);
+      encodeMs = Date.now() - encStart;
+      wavBytes = Math.round((wavBase64.length * 3) / 4);
       parts.push({
         inlineData: {
           mimeType: "audio/wav",
-          data: encodePcm16ToWavBase64(turn.audio),
+          data: wavBase64,
         },
       });
       parts.push({
@@ -588,13 +635,18 @@ export class StandardAudioSession {
     } else if (turn.question) {
       parts.push({ text: turn.question });
     }
+    const prepMs = Date.now() - prepStart;
 
+    const reqStart = Date.now();
     const result = await model.generateContentStream(parts, { signal });
+    const openMs = Date.now() - reqStart;
     void result.response.catch(() => {});
 
     let answer = "";
     let usage: any;
     let notifiedStart = false;
+    let firstRawChunkAt: number | undefined;
+    let firstTextAt: number | undefined;
 
     for await (const chunk of result.stream) {
       signal.throwIfAborted();
@@ -603,6 +655,7 @@ export class StandardAudioSession {
       }
       for (const part of chunk.candidates?.[0]?.content?.parts || []) {
         if (part.text && !("thought" in part && part.thought)) {
+          if (firstRawChunkAt === undefined) firstRawChunkAt = Date.now();
           const next = answer + part.text;
           // Suppress premature UI turn-start if the model only returns "SKIP"
           if (!notifiedStart && next.trim().length > 0) {
@@ -611,6 +664,7 @@ export class StandardAudioSession {
               continue;
             }
             notifiedStart = true;
+            firstTextAt = Date.now();
             this.isStreamingTurn = true;
             onFirstText();
             this.deps.onTurnStart();
@@ -624,10 +678,43 @@ export class StandardAudioSession {
     }
 
     signal.throwIfAborted();
+    const doneAt = Date.now();
+    const trimmed = answer.trim();
+    const isSkip = /^\[?skip\]?[.!]?$/i.test(trimmed) || !trimmed;
+    const effectiveFirstAt = firstTextAt ?? firstRawChunkAt;
+    const ttftMs = effectiveFirstAt !== undefined ? effectiveFirstAt - reqStart : doneAt - reqStart;
+    const streamMs = effectiveFirstAt !== undefined ? doneAt - effectiveFirstAt : 0;
+    const totalMs = doneAt - (turn.enqueuedAt ?? prepStart);
+    const clipInfo = turn.audioDurationMs
+      ? `clip=${formatDurationMs(turn.audioDurationMs)} (${Math.max(1, Math.round(wavBytes / 1024))}KB)`
+      : "text";
+    const retryInfo =
+      attempt > 0
+        ? `retries=${attempt} (backoff=${formatDurationMs(backoffMs)})`
+        : "";
+    const effectiveThinking = this.buildThinkingLevel();
+    const timingParts = [
+      clipInfo,
+      `think=${effectiveThinking.toLowerCase()}`,
+      `queue=${formatDurationMs(queueMs)}`,
+      turn.audio ? `encode=${formatDurationMs(encodeMs)}` : "",
+      `prep=${formatDurationMs(prepMs)}`,
+      `open=${formatDurationMs(openMs)}`,
+      `ttft=${formatDurationMs(ttftMs)}`,
+      `stream=${formatDurationMs(streamMs)}`,
+      retryInfo,
+      `total=${formatDurationMs(totalMs)}`,
+      isSkip ? "SKIP" : `out=${trimmed.length}ch`,
+    ].filter(Boolean);
+    this.deps.log?.(
+      `[Timing][DirectAudio] ${this.modelId} | ${timingParts.join(" | ")}`,
+    );
 
     if (usage) {
+      const thoughtTok = Number(usage.thoughtsTokenCount ?? 0) || 0;
+      const thoughtPart = thoughtTok > 0 ? `, thought=${thoughtTok}` : "";
       this.deps.log?.(
-        `[DirectAudio] Tokens (${this.modelId}): in=${usage.promptTokenCount ?? "?"}, out=${usage.candidatesTokenCount ?? "?"}, total=${usage.totalTokenCount ?? "?"}`,
+        `[DirectAudio] Tokens (${this.modelId}): in=${usage.promptTokenCount ?? "?"}, out=${usage.candidatesTokenCount ?? "?"}${thoughtPart}, total=${usage.totalTokenCount ?? "?"}`,
       );
       this.deps.onUsage?.({
         source: "direct-audio",
@@ -637,7 +724,7 @@ export class StandardAudioSession {
       });
     }
 
-    if (turn.audio && !/^\[?skip\]?[.!]?$/i.test(answer.trim()) && answer.trim()) {
+    if (turn.audio && !isSkip) {
       this.deps.onInputTranscript?.(
         `Voice (${((turn.audioDurationMs || 0) / 1000).toFixed(1)}s • ${this.modelId})`,
       );

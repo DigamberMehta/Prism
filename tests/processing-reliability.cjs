@@ -194,3 +194,65 @@ test("summary timeout retains history and permits another summary", async t => {
   assert.equal(helper.conversationSummary,"new summary");
   assert.equal(helper.conversationHistory.length,2);
 });
+
+test("recorded answers reach follow-ups and preferences stay in system instructions", async t => {
+  const {helper, deps} = fixture();
+  const old = { ...process.env };
+  t.after(() => {
+    for (const key of ["INTERVIEW_ROLE", "CODING_LANGUAGE"]) {
+      if (old[key] === undefined) delete process.env[key];
+      else process.env[key] = old[key];
+    }
+  });
+  process.env.INTERVIEW_ROLE = "Data Engineer";
+  process.env.CODING_LANGUAGE = "Rust";
+  const recording = {};
+  deps.getAudioHelper = () => ({
+    hasPendingAudio: () => true, getLatestRecording: () => recording,
+    saveCurrentRecordingForProcessing: async () => "test.wav",
+    getAudioBase64: async () => "YWJj", clearPendingAudio() {},
+  });
+  const requests = [];
+  global.fetch = async (_, opts) => {
+    requests.push(JSON.parse(opts.body));
+    return new Response(event("Use a hash map."));
+  };
+  await helper.processAudioOnly();
+  await helper.askFollowUpText("What about duplicates?");
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    const rules = request.systemInstruction.parts[0].text;
+    assert.match(rules, /Data Engineer/);
+    assert.match(rules, /default to Rust/);
+    assert.doesNotMatch(rules, /Java|What about duplicates/);
+    assert.deepEqual(request.generationConfig.responseModalities, ["TEXT"]);
+  }
+  const parts = requests[1].contents[0].parts;
+  assert.match(parts[0].text, /Use a hash map/);
+  assert.match(parts.at(-1).text, /What about duplicates\?$/);
+});
+
+test("native Live uses spoken guidance and keeps pinned documents labeled", () => {
+  const {buildInterviewSystemPrompt} = require("../dist-electron/InterviewPrompt");
+  const prompt = buildInterviewSystemPrompt({
+    nativeAudio: true, codingLanguage: "Kotlin",
+    pinnedDocs: [{kind:"jd", name:"Job", text:"Requires SQL"}],
+  });
+  assert.match(prompt, /spoken phrasing/);
+  assert.match(prompt, /default to Kotlin/);
+  assert.doesNotMatch(prompt, /Markdown|Java/);
+  assert.match(prompt, /"kind":"jd".*Requires SQL/);
+});
+
+test("full DSA prompts cover both solutions and end with interviewer questions", () => {
+  const {buildInterviewSystemPrompt} = require("../dist-electron/InterviewPrompt");
+  for (const nativeAudio of [false, true]) {
+    const prompt = buildInterviewSystemPrompt({nativeAudio, codingLanguage: "Python"});
+    assert.match(prompt, /default to Python/);
+    assert.match(prompt, /Brute force:.*working code.*dry run.*time and auxiliary space complexity/i);
+    assert.match(prompt, /From brute force to optimal:.*bottleneck.*step by step/);
+    assert.match(prompt, /Optimal solution:.*working code.*Dry run the same input.*time and auxiliary space complexity/);
+    assert.match(prompt, /4\. End with "Common interviewer follow-ups"/);
+    assert.doesNotMatch(prompt, /Show alternative solutions only on request/);
+  }
+});

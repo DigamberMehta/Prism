@@ -3,6 +3,7 @@ import { BrowserWindow, app, screen } from "electron";
 
 import { AudioHelper } from "./AudioHelper";
 import { FileReferenceHelper } from "./FileReferenceHelper";
+import { NotesHelper } from "./NotesHelper";
 import {
   DIRECT_AUDIO_MODE_ID,
   GeminiLiveHelper,
@@ -319,7 +320,13 @@ function classifyLog(raw: string): {
 } {
   const lower = raw.toLowerCase();
   let source = "App";
-  if (raw.includes("[GeminiLive]")) source = "Live API";
+  if (
+    raw.includes("[GeminiLive]") ||
+    raw.includes("[DirectAudio]") ||
+    raw.includes("[Timing]")
+  ) {
+    source = "Live API";
+  }
   else if (raw.includes("[AudioMixer]") || raw.includes("[SystemTap]") || raw.includes("[Mic]")) source = "Audio";
   else if (raw.includes("[API]") || raw.includes("ProcessingHelper") || raw.includes("Gemini")) source = "API";
   else if (raw.includes("[Screenshot]")) source = "Screen";
@@ -533,6 +540,7 @@ interface State {
   audioHelper: AudioHelper | null;
   geminiLiveHelper: GeminiLiveHelper | null;
   fileReferenceHelper: FileReferenceHelper | null;
+  notesHelper: NotesHelper | null;
   view: "initial" | "response" | "followup";
   step: number;
 }
@@ -555,6 +563,7 @@ const state: State = {
   audioHelper: null,
   geminiLiveHelper: null,
   fileReferenceHelper: null,
+  notesHelper: null,
   view: "initial",
   step: 0,
   PROCESSING_EVENTS: {
@@ -643,6 +652,7 @@ export interface initializeIpcHandlerDeps {
   setWindowOpacity: (value: number) => number;
   adjustWindowOpacity: (delta: number) => number;
   getFileReferenceHelper: () => FileReferenceHelper | null;
+  getNotesHelper: () => NotesHelper | null;
   getShortcutsHelper: () => ShortcutsHelper | null;
   getPinManager: () => PinManager;
 }
@@ -654,6 +664,7 @@ function initializeHelpers() {
   state.fileReferenceHelper = new FileReferenceHelper((msg, level) =>
     logToFile(msg, level),
   );
+  state.notesHelper = new NotesHelper((msg, level) => logToFile(msg, level));
   state.geminiLiveHelper = new GeminiLiveHelper({
     getApiKey: async () => (await getStoreValue("api-key")) || process.env.API_KEY,
     getLiveModel: async () => {
@@ -1288,6 +1299,7 @@ async function initializeApp() {
       setWindowOpacity,
       adjustWindowOpacity,
       getFileReferenceHelper,
+      getNotesHelper,
       getShortcutsHelper: () => state.shortcutsHelper,
       getPinManager,
     });
@@ -1409,6 +1421,10 @@ function getPinManager(): PinManager {
 
 function getFileReferenceHelper(): FileReferenceHelper | null {
   return state.fileReferenceHelper;
+}
+
+function getNotesHelper(): NotesHelper | null {
+  return state.notesHelper;
 }
 
 function getWindowOpacity(): number {

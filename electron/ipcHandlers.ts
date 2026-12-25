@@ -18,7 +18,7 @@ import {
 } from "./main";
 
 import { initializeIpcHandlerDeps } from "./main";
-import { ipcMain, screen, shell, systemPreferences } from "electron";
+import { clipboard, ipcMain, screen, shell, systemPreferences } from "electron";
 
 export function initializeIpcHandlers(deps: initializeIpcHandlerDeps): void {
   console.log("Initializing IPC handlers");
@@ -233,10 +233,11 @@ export function initializeIpcHandlers(deps: initializeIpcHandlerDeps): void {
         process.env.MODEL = model;
         if (liveModel) {
           process.env.LIVE_MODEL = liveModel;
-          // Never leave a billed audio session running behind a text-only selection.
+          // Seamlessly switch the running Live session to the new model (old session is
+          // always stopped first so no billed audio session remains behind a text choice).
           const live = deps.getGeminiLiveHelper();
           if (live?.getStatus().isLiveAudioActive && live.getStatus().model !== liveModel) {
-            await live.stopLiveSession();
+            await live.switchModel();
           }
         }
         if (thinkingLevel) {
@@ -262,6 +263,12 @@ export function initializeIpcHandlers(deps: initializeIpcHandlerDeps): void {
         }
         if (vadMode) {
           deps.getGeminiLiveHelper()?.updateVadMode(vadMode);
+        }
+        if (thinkingLevel || clampedMaxTokens !== undefined) {
+          deps.getGeminiLiveHelper()?.updateGenerationConfig({
+            thinkingLevel,
+            maxOutputTokens: clampedMaxTokens,
+          });
         }
 
         // Re-lock API key after a successful key change
@@ -844,6 +851,108 @@ export function initializeIpcHandlers(deps: initializeIpcHandlerDeps): void {
 
   ipcMain.handle("reset-usage-stats", () => {
     return { success: true, stats: resetUsageStats() };
+  });
+
+  // Notes & Recently Viewed handlers
+  ipcMain.handle("notes-list", () => {
+    const helper = deps.getNotesHelper();
+    return { success: true, notes: helper ? helper.listNotes() : [] };
+  });
+
+  ipcMain.handle(
+    "notes-save",
+    (
+      _event,
+      payload: {
+        id?: string;
+        title: string;
+        description: string;
+        pinned?: boolean;
+        keepAttachmentIds?: string[];
+        newFilePaths?: string[];
+      },
+    ) => {
+      const helper = deps.getNotesHelper();
+      if (!helper) {
+        return { success: false, notes: [], error: "NotesHelper not initialized" };
+      }
+      return helper.saveNote(payload);
+    },
+  );
+
+  ipcMain.handle(
+    "notes-toggle-pin",
+    (_event, payload: { id: string; pinned?: boolean }) => {
+      const helper = deps.getNotesHelper();
+      if (!helper) return { success: false, notes: [] };
+      return helper.togglePin(payload.id, payload.pinned);
+    },
+  );
+
+  ipcMain.handle("notes-mark-viewed", (_event, id: string) => {
+    const helper = deps.getNotesHelper();
+    if (!helper) return { success: false, notes: [] };
+    return helper.markViewed(id);
+  });
+
+  ipcMain.handle("notes-clear-recent", () => {
+    const helper = deps.getNotesHelper();
+    if (!helper) return { success: false, notes: [] };
+    return helper.clearRecent();
+  });
+
+  ipcMain.handle("notes-delete", (_event, id: string) => {
+    const helper = deps.getNotesHelper();
+    if (!helper) return { success: false, notes: [] };
+    return helper.deleteNote(id);
+  });
+
+  ipcMain.handle("notes-pick-files", async () => {
+    const helper = deps.getNotesHelper();
+    if (!helper) {
+      return { success: false, files: [], error: "NotesHelper not initialized" };
+    }
+    return await helper.pickFiles();
+  });
+
+  ipcMain.handle(
+    "notes-open-attachment",
+    async (
+      _event,
+      payload: { noteId: string; attachmentId: string; reveal?: boolean },
+    ) => {
+      const helper = deps.getNotesHelper();
+      if (!helper) {
+        return { success: false, error: "NotesHelper not initialized" };
+      }
+      return await helper.openAttachment(
+        payload.noteId,
+        payload.attachmentId,
+        Boolean(payload.reveal),
+      );
+    },
+  );
+
+  ipcMain.handle(
+    "notes-preview-attachment",
+    async (_event, payload: { noteId: string; attachmentId: string }) => {
+      const helper = deps.getNotesHelper();
+      if (!helper) {
+        return { success: false, error: "NotesHelper not initialized" };
+      }
+      return await helper.previewAttachment(
+        payload.noteId,
+        payload.attachmentId,
+      );
+    },
+  );
+
+  ipcMain.handle("read-clipboard-text", () => {
+    try {
+      return { success: true, text: clipboard.readText() || "" };
+    } catch (error) {
+      return { success: false, text: "", error: String(error) };
+    }
   });
 
   ipcMain.handle(

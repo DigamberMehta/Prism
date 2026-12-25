@@ -115,6 +115,55 @@ interface Window {
       audioBase64?: string;
       error?: string;
     }>;
+    // Notes & Recently Viewed
+    listNotes: () => Promise<{ success: boolean; notes: any[] }>;
+    saveNote: (payload: {
+      id?: string;
+      title: string;
+      description: string;
+      pinned?: boolean;
+      keepAttachmentIds?: string[];
+      newFilePaths?: string[];
+    }) => Promise<{ success: boolean; note?: any; notes: any[]; error?: string }>;
+    toggleNotePin: (payload: {
+      id: string;
+      pinned?: boolean;
+    }) => Promise<{ success: boolean; note?: any; notes: any[] }>;
+    markNoteViewed: (id: string) => Promise<{ success: boolean; notes: any[] }>;
+    clearRecentNotes: () => Promise<{ success: boolean; notes: any[] }>;
+    deleteNote: (id: string) => Promise<{ success: boolean; notes: any[] }>;
+    pickNoteFiles: () => Promise<{
+      success: boolean;
+      files: Array<{
+        name: string;
+        mimeType: string;
+        size: number;
+        sourcePath: string;
+      }>;
+      error?: string;
+    }>;
+    openNoteAttachment: (payload: {
+      noteId: string;
+      attachmentId: string;
+      reveal?: boolean;
+    }) => Promise<{ success: boolean; error?: string }>;
+    previewNoteAttachment: (payload: {
+      noteId: string;
+      attachmentId: string;
+    }) => Promise<{
+      success: boolean;
+      kind?: "text" | "image" | "unsupported";
+      name?: string;
+      mimeType?: string;
+      content?: string;
+      truncated?: boolean;
+      error?: string;
+    }>;
+    readClipboardText: () => Promise<{
+      success: boolean;
+      text: string;
+      error?: string;
+    }>;
   };
 
   electron?: {

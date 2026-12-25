@@ -25,11 +25,12 @@ scripts/
 swift-helpers/.build/
 swift-helpers/Package.resolved
 
-# Logs
+# Logs & local recordings
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+audio/
 
 # Runtime data
 pids
